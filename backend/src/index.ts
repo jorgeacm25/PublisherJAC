@@ -5,6 +5,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import cors from 'cors';
 import { z } from 'zod';
 import { migrate, pool } from './db.js';
+import { assertTimeZone, buildSchedule, type ScheduleOptions } from './schedule.js';
 
 const {
   PORT = '3000',
@@ -12,16 +13,30 @@ const {
   MAX_PER_DAY = '10',
   MIN_GAP_MIN = '15',
   MAX_GAP_MIN = '40',
+  // Zona horaria en la que se cuentan los días del cupo
+  TIMEZONE = 'America/Havana',
+  // Hora local a la que empieza el día siguiente cuando se llena el cupo
+  DAY_START_HOUR = '9',
 } = process.env;
 
 if (!API_KEY) throw new Error('Falta API_KEY');
+assertTimeZone(TIMEZONE);
 
 const maxPerDay = Number(MAX_PER_DAY);
 const minGapMs = Number(MIN_GAP_MIN) * 60_000;
 const maxGapMs = Number(MAX_GAP_MIN) * 60_000;
 const STALE_RUNNING_MIN = 10;
-// Hora (UTC) a la que empieza el día siguiente cuando se llena el cupo diario. 14 UTC = 9:00 en Cuba (UTC-5)
-const NEXT_DAY_START_HOUR_UTC = 14;
+// Error con el que se marca una tarea que la extensión empezó y nunca confirmó
+const STALE_ERROR =
+  'La extensión no confirmó el resultado. Revisa en Facebook si se publicó antes de volver a programarla.';
+
+const scheduleOptions: ScheduleOptions = {
+  timeZone: TIMEZONE,
+  maxPerDay,
+  minGapMs,
+  maxGapMs,
+  dayStartHour: Number(DAY_START_HOUR),
+};
 
 const app = express();
 app.use(cors());
@@ -109,29 +124,8 @@ const postSchema = z.object({
 
 const randomBetween = (min: number, max: number) => min + Math.random() * (max - min);
 
-function nextDayStart(from: Date): Date {
-  const d = new Date(from);
-  d.setUTCDate(d.getUTCDate() + 1);
-  d.setUTCHours(NEXT_DAY_START_HOUR_UTC, Math.floor(randomBetween(0, 30)), 0, 0);
-  return d;
-}
-
-/** Reparte N tareas en el tiempo, con huecos aleatorios y un máximo por día. */
-function buildSchedule(count: number): Date[] {
-  const times: Date[] = [];
-  let cursor = new Date(Date.now() + randomBetween(60_000, 5 * 60_000));
-  let inDay = 0;
-  for (let i = 0; i < count; i++) {
-    if (inDay >= maxPerDay) {
-      cursor = nextDayStart(cursor);
-      inDay = 0;
-    }
-    times.push(new Date(cursor));
-    inDay++;
-    cursor = new Date(cursor.getTime() + randomBetween(minGapMs, maxGapMs));
-  }
-  return times;
-}
+// Mismo candado que /tasks/next: programar y repartir tareas nunca ocurre a la vez
+const SCHEDULER_LOCK = 727001;
 
 api.post(
   '/posts',
@@ -142,11 +136,35 @@ api.post(
 
     // Orden aleatorio de grupos para no seguir siempre el mismo patrón
     const shuffled = [...groupIds].sort(() => Math.random() - 0.5);
-    const schedule = buildSchedule(shuffled.length);
 
     const client = await pool.connect();
     try {
       await client.query('begin');
+      await client.query('select pg_advisory_xact_lock($1)', [SCHEDULER_LOCK]);
+
+      // Las nuevas tareas van después de las ya programadas y de la última publicación
+      const { rows: anchorRows } = await client.query(
+        `select greatest(
+           (select max(scheduled_at) from tasks where status in ('pending', 'running')),
+           (select max(started_at) from tasks)
+         ) as anchor`,
+      );
+      // Tareas que ya ocupan cupo en cada día local
+      const { rows: dayRows } = await client.query(
+        `select to_char(coalesce(done_at, scheduled_at) at time zone $1, 'YYYY-MM-DD') as day,
+                count(*)::int as n
+         from tasks
+         where status in ('pending', 'running', 'done')
+           and coalesce(done_at, scheduled_at) >= now() - interval '2 days'
+         group by 1`,
+        [TIMEZONE],
+      );
+      const schedule = buildSchedule(shuffled.length, scheduleOptions, {
+        now: new Date(),
+        anchor: anchorRows[0].anchor ? new Date(anchorRows[0].anchor) : null,
+        usedByDay: Object.fromEntries(dayRows.map((r: { day: string; n: number }) => [r.day, r.n])),
+      });
+
       const { rows: postRows } = await client.query(
         'insert into posts (content, image_urls) values ($1, $2) returning *',
         [content, imageUrls],
@@ -201,23 +219,33 @@ api.get(
     try {
       await client.query('begin');
       // Serializa a los pedidos simultáneos de la extensión
-      await client.query('select pg_advisory_xact_lock(727001)');
+      await client.query('select pg_advisory_xact_lock($1)', [SCHEDULER_LOCK]);
 
-      // Recuperar tareas atascadas en 'running'
+      // Tareas atascadas en 'running': la extensión pudo publicar y no llegar a avisar,
+      // así que no se reintentan solas (evita publicar dos veces). Quedan como fallidas para revisar.
       await client.query(
-        `update tasks set status = 'pending'
+        `update tasks set status = 'failed', error = $2
          where status = 'running' and started_at < now() - ($1 || ' minutes')::interval`,
-        [STALE_RUNNING_MIN],
+        [STALE_RUNNING_MIN, STALE_ERROR],
       );
 
       const { rows: running } = await client.query(
         "select 1 from tasks where status = 'running' limit 1",
       );
+      // Cupo del día local; las tareas sin confirmar cuentan porque pudieron publicarse
       const { rows: quota } = await client.query(
         `select count(*)::int as n from tasks
-         where status = 'done' and done_at >= date_trunc('day', now() at time zone 'utc') at time zone 'utc'`,
+         where (status = 'done' or (status = 'failed' and error = $2))
+           and coalesce(done_at, started_at) >= date_trunc('day', now() at time zone $1) at time zone $1`,
+        [TIMEZONE, STALE_ERROR],
       );
-      if (running.length || quota[0].n >= maxPerDay) {
+      // Hueco mínimo desde la última vez que se abrió un grupo, aunque haya tareas atrasadas
+      // (por ejemplo, si Chrome estuvo cerrado) o sean de publicaciones distintas
+      const { rows: recent } = await client.query(
+        `select 1 from tasks where started_at > now() - ($1 || ' milliseconds')::interval limit 1`,
+        [minGapMs],
+      );
+      if (running.length || recent.length || quota[0].n >= maxPerDay) {
         await client.query('commit');
         return res.json({ task: null });
       }
@@ -268,25 +296,33 @@ api.post(
     const parsed = resultSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
     const { ok, error } = parsed.data;
+    if (!z.string().uuid().safeParse(req.params.id).success) {
+      return res.status(400).json({ error: 'Id de tarea no válido' });
+    }
 
+    // Solo se aceptan resultados de tareas en curso. Un éxito tardío también se acepta si la
+    // tarea se había marcado como "sin confirmar", porque confirma que sí se publicó.
+    let rowCount: number | null;
     if (ok) {
-      await pool.query(
-        "update tasks set status = 'done', done_at = now(), error = null where id = $1",
-        [req.params.id],
-      );
+      ({ rowCount } = await pool.query(
+        `update tasks set status = 'done', done_at = now(), error = null
+         where id = $1 and (status = 'running' or (status = 'failed' and error = $2))`,
+        [req.params.id, STALE_ERROR],
+      ));
     } else {
       // Hasta 2 intentos; luego se marca como fallida
       const retryAt = new Date(Date.now() + randomBetween(10, 20) * 60_000);
-      await pool.query(
+      ({ rowCount } = await pool.query(
         `update tasks set
            status = case when attempts < 2 then 'pending' else 'failed' end,
            scheduled_at = case when attempts < 2 then $2 else scheduled_at end,
            error = $3
-         where id = $1`,
+         where id = $1 and status = 'running'`,
         [req.params.id, retryAt, error ?? 'Error desconocido'],
-      );
+      ));
     }
-    res.json({ ok: true });
+    // 200 en ambos casos para que la extensión no lo trate como un fallo de red
+    res.json({ ok: true, applied: (rowCount ?? 0) > 0 });
   }),
 );
 
