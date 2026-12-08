@@ -39,7 +39,13 @@ El proyecto `fb-publisher` ya tiene un Postgres y un servicio `app` con las vari
 
 ## Límites de seguridad
 
-- Máximo 10 publicaciones por día (`MAX_PER_DAY`).
-- Separación aleatoria de 15 a 40 minutos entre publicaciones.
+- Máximo 10 publicaciones por día (`MAX_PER_DAY`), contando el día en la hora local
+  (`TIMEZONE`, por defecto `America/Havana`). Al llenarse, sigue al día siguiente a las 9:00 (`DAY_START_HOUR`).
+- Separación aleatoria de 15 a 40 minutos entre publicaciones, también entre publicaciones
+  programadas por separado. Aunque haya tareas atrasadas (Chrome cerrado), nunca se abren dos grupos
+  con menos de `MIN_GAP_MIN` minutos.
 - Una sola publicación a la vez.
+- Si la extensión empieza una publicación y no confirma el resultado en 10 minutos, la tarea queda
+  como fallida («no confirmó») en vez de reintentarse, para no publicar dos veces. Revisa el grupo en
+  Facebook antes de volver a programarla.
 - Usa una cuenta secundaria: automatizar publicaciones va contra los términos de Facebook.
