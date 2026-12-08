@@ -1,17 +1,105 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createApi, loadConfig, saveConfig, type Config, type Group, type Task } from './api';
 
 type Tab = 'publicar' | 'grupos' | 'estado' | 'conexion';
 
+const APP_VERSION = 'v0.1.0';
+const OPERATOR_NAME = 'Jorge Ariel';
+const REFRESH_MS = 30_000;
+// Deben coincidir con MAX_PER_DAY / MIN_GAP_MIN / MAX_GAP_MIN del backend (solo se muestran)
+const MAX_PER_DAY = 10;
+const GAP_LABEL = '15–40 min';
+const DRAFT_KEY = 'fb-publisher-draft';
+const EMOJIS = ['😀', '😍', '🔥', '✅', '⭐', '🎉', '📦', '🚚', '🛵', '💰', '📍', '📞', '👉', '🙌', '💯', '🇨🇺'];
+
 const STATUS_LABEL: Record<Task['status'], string> = {
   pending: 'Pendiente',
-  running: 'Publicando…',
+  running: 'Publicando',
   done: 'Publicada',
   failed: 'Falló',
 };
 
 const fmt = (iso: string | null) =>
   iso ? new Date(iso).toLocaleString('es', { dateStyle: 'short', timeStyle: 'short' }) : '—';
+
+const hhmm = (iso: string | null) =>
+  iso ? new Date(iso).toLocaleTimeString('es', { hour: '2-digit', minute: '2-digit' }) : '--:--';
+
+const shortId = (id: string) => `#${id.replace(/-/g, '').slice(0, 6)}`;
+
+const isToday = (iso: string | null) => {
+  if (!iso) return false;
+  const d = new Date(iso);
+  const n = new Date();
+  return d.getFullYear() === n.getFullYear() && d.getMonth() === n.getMonth() && d.getDate() === n.getDate();
+};
+
+function relative(iso: string) {
+  const mins = Math.round((new Date(iso).getTime() - Date.now()) / 60_000);
+  if (mins <= 0) return 'en breve';
+  if (mins < 60) return `en ${mins} min`;
+  if (isToday(iso)) return `en ${Math.floor(mins / 60)} h ${mins % 60} min`;
+  return fmt(iso);
+}
+
+function describe(t: Task) {
+  switch (t.status) {
+    case 'done':
+      return `Publicada a las ${hhmm(t.done_at)} vía extensión`;
+    case 'running':
+      return 'Publicando en Facebook…';
+    case 'pending':
+      return `Programada ${relative(t.scheduled_at)}`;
+    case 'failed':
+      return t.error ?? `Falló tras ${t.attempts} intento(s)`;
+  }
+}
+
+/* ---------- Iconos (SVG en línea, sin dependencias) ---------- */
+const Icon = {
+  send: (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M22 2 11 13" />
+      <path d="M22 2 15 22l-4-9-9-4 20-7Z" />
+    </svg>
+  ),
+  users: (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+      <circle cx="9" cy="7" r="4" />
+      <path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75" />
+    </svg>
+  ),
+  clock: (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <circle cx="12" cy="12" r="10" />
+      <path d="M12 6v6l4 2" />
+    </svg>
+  ),
+  search: (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <circle cx="11" cy="11" r="7" />
+      <path d="m21 21-4.3-4.3" />
+    </svg>
+  ),
+  chevron: (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="m6 9 6 6 6-6" />
+    </svg>
+  ),
+  smile: (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <circle cx="12" cy="12" r="10" />
+      <path d="M8 14s1.5 2 4 2 4-2 4-2M9 9h.01M15 9h.01" />
+    </svg>
+  ),
+  refresh: (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M21 12a9 9 0 1 1-3-6.7L21 8" />
+      <path d="M21 3v5h-5" />
+    </svg>
+  ),
+};
 
 export default function App() {
   const [config, setConfig] = useState<Config>(loadConfig);
@@ -22,6 +110,7 @@ export default function App() {
   const [groups, setGroups] = useState<Group[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [error, setError] = useState('');
+  const [lastRefresh, setLastRefresh] = useState<number | null>(null);
 
   const refreshGroups = useCallback(async () => {
     try {
@@ -35,6 +124,7 @@ export default function App() {
   const refreshTasks = useCallback(async () => {
     try {
       setTasks(await api.tasks());
+      setLastRefresh(Date.now());
       setError('');
     } catch (e) {
       setError((e as Error).message);
@@ -45,72 +135,121 @@ export default function App() {
     if (!configured) return;
     refreshGroups();
     refreshTasks();
-    const id = setInterval(refreshTasks, 30_000);
+    const id = setInterval(refreshTasks, REFRESH_MS);
     return () => clearInterval(id);
   }, [configured, refreshGroups, refreshTasks]);
 
+  const online = configured && !error && lastRefresh !== null;
+  const serverLabel = !configured ? 'Sin configurar' : error ? 'Servidor: error' : online ? 'Servidor: en línea' : 'Conectando…';
+  const maskedKey = config.apiKey ? `••••••${config.apiKey.slice(-2)}` : 'sin clave';
+
+  const tabs: [Tab, string, ReactNode][] = [
+    ['publicar', 'Publicar', Icon.send],
+    ['grupos', `Grupos (${groups.length})`, Icon.users],
+    ['estado', 'Estado', Icon.clock],
+    ['conexion', 'Conexión', <span className={`dot ${online ? 'ok' : error ? 'err' : ''}`} aria-hidden="true" />],
+  ];
+
   return (
-    <div className="app">
-      <header>
-        <h1>FB Publisher</h1>
-        <nav>
-          {(
-            [
-              ['publicar', 'Publicar'],
-              ['grupos', 'Grupos'],
-              ['estado', 'Estado'],
-              ['conexion', 'Conexión'],
-            ] as [Tab, string][]
-          ).map(([id, label]) => (
-            <button key={id} className={tab === id ? 'active' : ''} onClick={() => setTab(id)}>
+    <div className="shell">
+      <header className="topbar">
+        <div className="brand">
+          <span className="brand-mark">{Icon.send}</span>
+          <div>
+            <div className="brand-name">FB Publisher</div>
+            <div className="brand-sub">
+              {APP_VERSION} · {online ? 'Conectado' : configured ? 'Sin respuesta' : 'Sin conectar'}
+            </div>
+          </div>
+        </div>
+
+        <nav className="tabs" aria-label="Secciones">
+          {tabs.map(([id, label, icon]) => (
+            <button
+              key={id}
+              className={`tab ${tab === id ? 'active' : ''}`}
+              aria-current={tab === id ? 'page' : undefined}
+              onClick={() => setTab(id)}
+            >
+              <span className="tab-icon">{icon}</span>
               {label}
             </button>
           ))}
         </nav>
+
+        <div className="topbar-meta">
+          <span className="pill mono" title="Clave de API guardada en este navegador">
+            Clave: {maskedKey}
+          </span>
+          <span className={`pill status ${online ? 'ok' : error ? 'err' : 'idle'}`}>{serverLabel}</span>
+          <span className="operator">{OPERATOR_NAME}</span>
+        </div>
       </header>
 
-      {error && <p className="error">{error}</p>}
+      <main className="content">
+        {error && (
+          <div className="alert" role="alert">
+            {error}
+          </div>
+        )}
 
-      {tab === 'publicar' && (
-        <Compose
-          groups={groups.filter((g) => g.active)}
-          disabled={!configured}
-          onCreate={async (content, ids, variants) => {
-            await api.createPost(content, ids, variants);
-            await refreshTasks();
-            setTab('estado');
-          }}
-        />
-      )}
+        {tab === 'publicar' && (
+          <div className="layout-2col">
+            <Compose
+              groups={groups.filter((g) => g.active)}
+              disabled={!configured}
+              onCreate={async (content, ids, variants) => {
+                await api.createPost(content, ids, variants);
+                await refreshTasks();
+                setTab('estado');
+              }}
+            />
+            <Queue tasks={tasks} lastRefresh={lastRefresh} onRefresh={refreshTasks} onSeeAll={() => setTab('estado')} />
+          </div>
+        )}
 
-      {tab === 'grupos' && (
-        <Groups
-          groups={groups}
-          onAdd={async (name, url) => {
-            await api.addGroup(name, url);
-            await refreshGroups();
-          }}
-          onToggle={async (id, active) => {
-            await api.setGroupActive(id, active);
-            await refreshGroups();
-          }}
-        />
-      )}
+        {tab === 'grupos' && (
+          <Groups
+            groups={groups}
+            onAdd={async (name, url) => {
+              await api.addGroup(name, url);
+              await refreshGroups();
+            }}
+            onToggle={async (id, active) => {
+              await api.setGroupActive(id, active);
+              await refreshGroups();
+            }}
+          />
+        )}
 
-      {tab === 'estado' && <Status tasks={tasks} onRefresh={refreshTasks} />}
+        {tab === 'estado' && <Status tasks={tasks} onRefresh={refreshTasks} />}
 
-      {tab === 'conexion' && (
-        <Connection
-          config={config}
-          onSave={(c) => {
-            saveConfig(c);
-            setConfig(c);
-            setTab('publicar');
-          }}
-        />
-      )}
+        {tab === 'conexion' && (
+          <Connection
+            config={config}
+            onSave={(c) => {
+              saveConfig(c);
+              setConfig(c);
+              setTab('publicar');
+            }}
+          />
+        )}
+      </main>
     </div>
   );
+}
+
+/* ---------- Compositor ---------- */
+
+type Draft = { content: string; selected: string[]; variants: Record<string, string> };
+
+function loadDraft(): Draft | null {
+  try {
+    const raw = localStorage.getItem(DRAFT_KEY);
+    return raw ? (JSON.parse(raw) as Draft) : null;
+  } catch {
+    return null;
+  }
 }
 
 function Compose(props: {
@@ -118,12 +257,23 @@ function Compose(props: {
   disabled: boolean;
   onCreate: (content: string, groupIds: string[], variants: Record<string, string>) => Promise<void>;
 }) {
-  const [content, setContent] = useState('');
-  const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [variants, setVariants] = useState<Record<string, string>>({});
+  const draft = useMemo(loadDraft, []);
+  const [content, setContent] = useState(draft?.content ?? '');
+  const [selected, setSelected] = useState<Set<string>>(new Set(draft?.selected ?? []));
+  const [variants, setVariants] = useState<Record<string, string>>(draft?.variants ?? {});
   const [showVariants, setShowVariants] = useState(false);
+  const [showEmoji, setShowEmoji] = useState(false);
+  const [query, setQuery] = useState('');
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState('');
+  const [note, setNote] = useState('');
+  const textRef = useRef<HTMLTextAreaElement>(null);
+
+  // Ignora selecciones del borrador de grupos que ya no están activos
+  const validSelected = useMemo(
+    () => new Set([...selected].filter((id) => props.groups.some((g) => g.id === id))),
+    [selected, props.groups],
+  );
 
   const toggle = (id: string) =>
     setSelected((prev) => {
@@ -133,19 +283,49 @@ function Compose(props: {
       return next;
     });
 
-  const allSelected = props.groups.length > 0 && selected.size === props.groups.length;
+  const allSelected = props.groups.length > 0 && validSelected.size === props.groups.length;
+  const filtered = props.groups.filter((g) => g.name.toLowerCase().includes(query.trim().toLowerCase()));
+  const selectedGroups = props.groups.filter((g) => validSelected.has(g.id));
+  const variantCount = selectedGroups.filter((g) => variants[g.id]?.trim()).length;
+
+  function insertEmoji(emoji: string) {
+    const el = textRef.current;
+    const start = el?.selectionStart ?? content.length;
+    const end = el?.selectionEnd ?? content.length;
+    setContent(content.slice(0, start) + emoji + content.slice(end));
+    requestAnimationFrame(() => {
+      el?.focus();
+      el?.setSelectionRange(start + emoji.length, start + emoji.length);
+    });
+  }
+
+  function saveDraft() {
+    try {
+      const d: Draft = { content, selected: [...validSelected], variants };
+      localStorage.setItem(DRAFT_KEY, JSON.stringify(d));
+      setNote('Borrador guardado en este navegador');
+    } catch {
+      setNote('No se pudo guardar el borrador');
+    }
+  }
 
   async function submit() {
     setBusy(true);
     setMsg('');
+    setNote('');
     try {
-      const ids = [...selected];
+      const ids = [...validSelected];
       const used: Record<string, string> = {};
       for (const id of ids) if (variants[id]?.trim()) used[id] = variants[id];
       await props.onCreate(content, ids, used);
       setContent('');
       setSelected(new Set());
       setVariants({});
+      try {
+        localStorage.removeItem(DRAFT_KEY);
+      } catch {
+        /* ignorar */
+      }
     } catch (e) {
       setMsg((e as Error).message);
     } finally {
@@ -153,67 +333,291 @@ function Compose(props: {
     }
   }
 
-  return (
-    <section>
-      <label htmlFor="content">Publicación</label>
-      <textarea
-        id="content"
-        rows={8}
-        value={content}
-        onChange={(e) => setContent(e.target.value)}
-        placeholder="Escribe aquí el texto que se publicará en los grupos…"
-      />
+  const canSubmit = !busy && !props.disabled && content.trim() !== '' && validSelected.size > 0;
 
-      <div className="row">
-        <h2>Grupos ({selected.size} de {props.groups.length})</h2>
-        <button
-          className="link"
-          onClick={() => setSelected(allSelected ? new Set() : new Set(props.groups.map((g) => g.id)))}
-        >
-          {allSelected ? 'Quitar todos' : 'Seleccionar todos'}
-        </button>
+  return (
+    <section className="card">
+      <div className="card-head">
+        <div>
+          <h2>Crear publicación</h2>
+          <p className="sub">Programa una publicación en los grupos seleccionados con intervalos aleatorios</p>
+        </div>
       </div>
 
-      {props.groups.length === 0 && <p className="muted">Primero añade grupos en la pestaña Grupos.</p>}
+      <div className="card-body">
+        <div className="composer">
+          <textarea
+            id="content"
+            ref={textRef}
+            rows={6}
+            value={content}
+            onChange={(e) => setContent(e.target.value)}
+            placeholder="Escribe aquí el texto que se publicará en los grupos…"
+            aria-label="Texto de la publicación"
+          />
+          <div className="composer-bar">
+            <span className="mono muted">{content.length} caracteres</span>
+            <div className="composer-actions">
+              <div className="popover-wrap">
+                <button
+                  type="button"
+                  className="btn-chip"
+                  aria-expanded={showEmoji}
+                  onClick={() => setShowEmoji((v) => !v)}
+                >
+                  <span className="ico">{Icon.smile}</span>
+                  Insertar emoji
+                </button>
+                {showEmoji && (
+                  <div className="popover emoji-grid" role="menu">
+                    {EMOJIS.map((e) => (
+                      <button
+                        key={e}
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          insertEmoji(e);
+                          setShowEmoji(false);
+                        }}
+                      >
+                        {e}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
 
-      <ul className="list">
-        {props.groups.map((g) => (
-          <li key={g.id}>
-            <label className="check">
-              <input type="checkbox" checked={selected.has(g.id)} onChange={() => toggle(g.id)} />
-              <span>{g.name}</span>
-            </label>
-            {showVariants && selected.has(g.id) && (
-              <textarea
-                rows={3}
-                value={variants[g.id] ?? ''}
-                onChange={(e) => setVariants({ ...variants, [g.id]: e.target.value })}
-                placeholder="Texto distinto para este grupo (opcional)"
+        <div className="section-head">
+          <h3>
+            Publicar en grupos{' '}
+            <span className="muted">
+              ({validSelected.size} de {props.groups.length} seleccionados)
+            </span>
+          </h3>
+          <div className="section-tools">
+            <label className="search">
+              <span className="ico">{Icon.search}</span>
+              <input
+                type="search"
+                placeholder="Buscar grupos…"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                aria-label="Buscar grupos"
               />
-            )}
-          </li>
-        ))}
-      </ul>
+            </label>
+            <button
+              type="button"
+              className="btn-link"
+              disabled={props.groups.length === 0}
+              onClick={() => setSelected(allSelected ? new Set() : new Set(props.groups.map((g) => g.id)))}
+            >
+              {allSelected ? 'Quitar todos' : 'Seleccionar todos'}
+            </button>
+          </div>
+        </div>
 
-      <label className="check">
-        <input type="checkbox" checked={showVariants} onChange={(e) => setShowVariants(e.target.checked)} />
-        <span>Cambiar el texto por grupo (recomendado para evitar bloqueos)</span>
-      </label>
+        {props.groups.length === 0 ? (
+          <p className="empty">Primero añade grupos en la pestaña Grupos.</p>
+        ) : filtered.length === 0 ? (
+          <p className="empty">Ningún grupo coincide con «{query}».</p>
+        ) : (
+          <ul className="group-grid">
+            {filtered.map((g) => (
+              <li key={g.id}>
+                <label className={`group-option ${validSelected.has(g.id) ? 'on' : ''}`}>
+                  <input type="checkbox" checked={validSelected.has(g.id)} onChange={() => toggle(g.id)} />
+                  <span className="truncate">{g.name}</span>
+                </label>
+              </li>
+            ))}
+          </ul>
+        )}
 
-      <button
-        className="primary"
-        disabled={busy || props.disabled || !content.trim() || selected.size === 0}
-        onClick={submit}
-      >
-        {busy ? 'Programando…' : `Programar en ${selected.size} grupo(s)`}
-      </button>
-      {msg && <p className="error">{msg}</p>}
-      <p className="muted">
-        Se publicarán una a una, con 15 a 40 minutos entre cada una, mientras Chrome esté abierto con la extensión.
-      </p>
+        <div className={`panel ${showVariants ? 'open' : ''}`}>
+          <button
+            type="button"
+            className="panel-head"
+            aria-expanded={showVariants}
+            onClick={() => setShowVariants((v) => !v)}
+          >
+            <span className="ico accent">{Icon.send}</span>
+            <span className="panel-title">Variantes por grupo e intervalos</span>
+            <span className="panel-meta">
+              {variantCount > 0 ? `${variantCount} variante(s)` : 'Texto original'}
+            </span>
+            <span className="ico chevron">{Icon.chevron}</span>
+          </button>
+          <div className="panel-body">
+            <p className="muted small">
+              Cambiar el texto por grupo es recomendable para evitar bloqueos. Cada publicación sale con un hueco
+              aleatorio de {GAP_LABEL} y un máximo de {MAX_PER_DAY} al día.
+            </p>
+            {showVariants &&
+              (selectedGroups.length === 0 ? (
+                <p className="empty">Selecciona grupos para escribir variantes.</p>
+              ) : (
+                <ul className="variant-list">
+                  {selectedGroups.map((g, i) => (
+                    <li key={g.id}>
+                      <div className="variant-label">
+                        <span className="mono muted">Grupo {i + 1}</span>
+                        <strong className="truncate">{g.name}</strong>
+                        <span className={`tag ${variants[g.id]?.trim() ? 'accent' : ''}`}>
+                          {variants[g.id]?.trim() ? 'Variante propia' : 'Texto original'}
+                        </span>
+                      </div>
+                      <textarea
+                        rows={3}
+                        value={variants[g.id] ?? ''}
+                        onChange={(e) => setVariants({ ...variants, [g.id]: e.target.value })}
+                        placeholder="Texto distinto para este grupo (opcional)"
+                      />
+                    </li>
+                  ))}
+                </ul>
+              ))}
+          </div>
+        </div>
+
+        {msg && <div className="alert">{msg}</div>}
+      </div>
+
+      <div className="card-foot">
+        <div className="btn-row">
+          <button className="btn btn-primary" disabled={!canSubmit} onClick={submit}>
+            {busy ? 'Programando…' : `Programar en ${validSelected.size} grupo(s)`}
+          </button>
+          <button className="btn btn-secondary" type="button" disabled={!content.trim()} onClick={saveDraft}>
+            Guardar borrador
+          </button>
+        </div>
+        <p className="foot-note">
+          {note ||
+            `${validSelected.size} tarea(s) en cola con huecos aleatorios de ${GAP_LABEL} (máx. ${MAX_PER_DAY}/día). Chrome debe seguir abierto con la extensión.`}
+        </p>
+      </div>
     </section>
   );
 }
+
+/* ---------- Cola y actividad ---------- */
+
+function useNow(intervalMs = 1000) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), intervalMs);
+    return () => clearInterval(id);
+  }, [intervalMs]);
+  return now;
+}
+
+function TaskRow({ t }: { t: Task }) {
+  const time = t.status === 'done' ? t.done_at : t.scheduled_at;
+  return (
+    <li className={`task ${t.status}`}>
+      <div className="task-main">
+        <div className="task-title">
+          <span className="mono">
+            {shortId(t.id)} · {hhmm(time)}
+          </span>
+          <span className="sep">·</span>
+          <span className="truncate">{t.groups?.name ?? 'Grupo eliminado'}</span>
+        </div>
+        <div className={`task-desc ${t.status === 'failed' ? 'err' : ''}`}>{describe(t)}</div>
+      </div>
+      <StatusBadge status={t.status} />
+    </li>
+  );
+}
+
+function StatusBadge({ status }: { status: Task['status'] }) {
+  return (
+    <span className={`badge ${status}`}>
+      {status === 'running' && <span className="pulse" aria-hidden="true" />}
+      {STATUS_LABEL[status]}
+    </span>
+  );
+}
+
+function Queue(props: { tasks: Task[]; lastRefresh: number | null; onRefresh: () => void; onSeeAll: () => void }) {
+  const now = useNow();
+  const active = props.tasks
+    .filter((t) => t.status === 'pending' || t.status === 'running')
+    .sort((a, b) => a.scheduled_at.localeCompare(b.scheduled_at));
+  const recent = props.tasks
+    .filter((t) => t.status === 'done' || t.status === 'failed')
+    .sort((a, b) => (b.done_at ?? b.scheduled_at).localeCompare(a.done_at ?? a.scheduled_at))
+    .slice(0, 3)
+    .reverse();
+  const list = [...recent, ...active].slice(0, 8);
+
+  const today = props.tasks.filter((t) => isToday(t.status === 'done' ? t.done_at : t.scheduled_at));
+  const c = { done: 0, running: 0, pending: 0, failed: 0 };
+  for (const t of today) c[t.status]++;
+  const used = c.done + c.running;
+  const pct = Math.min(100, (used / MAX_PER_DAY) * 100);
+
+  const nextIn = props.lastRefresh ? Math.max(0, Math.ceil((props.lastRefresh + REFRESH_MS - now) / 1000)) : null;
+  const ago = props.lastRefresh ? Math.round((now - props.lastRefresh) / 1000) : null;
+
+  return (
+    <aside className="card queue">
+      <div className="card-head">
+        <div>
+          <h2>Cola y actividad</h2>
+          <p className="sub">
+            {nextIn === null
+              ? 'Esperando datos…'
+              : `Auto-refresco en ${nextIn}s · ${ago !== null && ago < 5 ? 'actualizado ahora' : `hace ${ago}s`}`}
+          </p>
+        </div>
+        <div className="head-tools">
+          <span className="pill">
+            {active.length} en cola · {MAX_PER_DAY}/día
+          </span>
+          <button className="icon-btn" onClick={props.onRefresh} aria-label="Actualizar cola" title="Actualizar">
+            {Icon.refresh}
+          </button>
+        </div>
+      </div>
+
+      {list.length === 0 ? (
+        <p className="empty pad">Aún no hay publicaciones en cola.</p>
+      ) : (
+        <ul className="task-list">
+          {list.map((t) => (
+            <TaskRow key={t.id} t={t} />
+          ))}
+        </ul>
+      )}
+
+      <div className="card-foot">
+        <div className="quota">
+          <div className="quota-head">
+            <strong>Cupo de hoy</strong>
+            <span className="mono">
+              {used}/{MAX_PER_DAY}
+            </span>
+          </div>
+          <div className="meter" role="progressbar" aria-valuemin={0} aria-valuemax={MAX_PER_DAY} aria-valuenow={used}>
+            <span style={{ width: `${pct}%` }} />
+          </div>
+          <p className="muted small mono">
+            {c.done} publicadas · {c.running} en curso · {c.pending} pendientes · {c.failed} fallidas
+          </p>
+        </div>
+        <button className="btn-link" onClick={props.onSeeAll}>
+          Ver todo el historial →
+        </button>
+      </div>
+    </aside>
+  );
+}
+
+/* ---------- Grupos ---------- */
 
 function Groups(props: {
   groups: Group[];
@@ -235,38 +639,82 @@ function Groups(props: {
     }
   }
 
-  return (
-    <section>
-      <h2>Añadir grupo</h2>
-      <input placeholder="Nombre (para ti)" value={name} onChange={(e) => setName(e.target.value)} />
-      <input
-        placeholder="https://www.facebook.com/groups/…"
-        value={url}
-        onChange={(e) => setUrl(e.target.value)}
-      />
-      <button className="primary" disabled={!name.trim() || !url.trim()} onClick={add}>
-        Añadir
-      </button>
-      {msg && <p className="error">{msg}</p>}
+  const activeCount = props.groups.filter((g) => g.active).length;
 
-      <h2>Mis grupos ({props.groups.length})</h2>
-      <ul className="list">
-        {props.groups.map((g) => (
-          <li key={g.id} className="row">
-            <div>
-              <strong>{g.name}</strong>
-              <div className="muted small">{g.url}</div>
-            </div>
-            <label className="check">
-              <input type="checkbox" checked={g.active} onChange={(e) => props.onToggle(g.id, e.target.checked)} />
-              <span>Activo</span>
+  return (
+    <div className="stack narrow">
+      <section className="card">
+        <div className="card-head">
+          <div>
+            <h2>Añadir grupo</h2>
+            <p className="sub">Pega el enlace del grupo de Facebook y ponle un nombre para identificarlo</p>
+          </div>
+        </div>
+        <div className="card-body">
+          <div className="form-grid">
+            <label className="field">
+              <span>Nombre</span>
+              <input placeholder="Nombre (para ti)" value={name} onChange={(e) => setName(e.target.value)} />
             </label>
-          </li>
-        ))}
-      </ul>
-    </section>
+            <label className="field">
+              <span>URL del grupo</span>
+              <input
+                placeholder="https://www.facebook.com/groups/…"
+                value={url}
+                onChange={(e) => setUrl(e.target.value)}
+              />
+            </label>
+          </div>
+          {msg && <div className="alert">{msg}</div>}
+        </div>
+        <div className="card-foot">
+          <button className="btn btn-primary" disabled={!name.trim() || !url.trim()} onClick={add}>
+            Añadir grupo
+          </button>
+        </div>
+      </section>
+
+      <section className="card">
+        <div className="card-head">
+          <div>
+            <h2>Mis grupos</h2>
+            <p className="sub">Solo los grupos activos aparecen al publicar</p>
+          </div>
+          <span className="pill">
+            {activeCount} activos · {props.groups.length} total
+          </span>
+        </div>
+        {props.groups.length === 0 ? (
+          <p className="empty pad">Aún no has añadido grupos.</p>
+        ) : (
+          <ul className="rows">
+            {props.groups.map((g) => (
+              <li key={g.id}>
+                <div className="row-main">
+                  <strong className="truncate">{g.name}</strong>
+                  <a className="row-sub truncate" href={g.url} target="_blank" rel="noreferrer">
+                    {g.url}
+                  </a>
+                </div>
+                <label className="switch">
+                  <input
+                    type="checkbox"
+                    checked={g.active}
+                    onChange={(e) => props.onToggle(g.id, e.target.checked)}
+                  />
+                  <span className="track" aria-hidden="true" />
+                  <span className="switch-label">{g.active ? 'Activo' : 'Inactivo'}</span>
+                </label>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+    </div>
   );
 }
+
+/* ---------- Estado ---------- */
 
 function Status(props: { tasks: Task[]; onRefresh: () => void }) {
   const counts = props.tasks.reduce<Record<string, number>>((acc, t) => {
@@ -275,58 +723,92 @@ function Status(props: { tasks: Task[]; onRefresh: () => void }) {
   }, {});
 
   return (
-    <section>
-      <div className="row">
-        <h2>Estado de las publicaciones</h2>
-        <button className="link" onClick={props.onRefresh}>
+    <section className="card narrow">
+      <div className="card-head">
+        <div>
+          <h2>Estado de las publicaciones</h2>
+          <p className="sub">Últimas 200 tareas, de la más reciente a la más antigua</p>
+        </div>
+        <button className="btn btn-secondary btn-sm" onClick={props.onRefresh}>
+          <span className="ico">{Icon.refresh}</span>
           Actualizar
         </button>
       </div>
-      <p className="muted">
-        {counts.pending ?? 0} pendientes · {counts.done ?? 0} publicadas · {counts.failed ?? 0} fallidas
-      </p>
-      <ul className="list">
-        {props.tasks.map((t) => (
-          <li key={t.id}>
-            <div className="row">
-              <strong>{t.groups?.name ?? 'Grupo eliminado'}</strong>
-              <span className={`badge ${t.status}`}>{STATUS_LABEL[t.status]}</span>
-            </div>
-            <div className="muted small">
-              {t.status === 'done' ? `Publicada: ${fmt(t.done_at)}` : `Programada: ${fmt(t.scheduled_at)}`}
-            </div>
-            {t.error && <div className="error small">{t.error}</div>}
-          </li>
+
+      <div className="stats">
+        {(['pending', 'running', 'done', 'failed'] as Task['status'][]).map((s) => (
+          <div key={s} className={`stat ${s}`}>
+            <span className="stat-num mono">{counts[s] ?? 0}</span>
+            <span className="stat-label">{STATUS_LABEL[s]}</span>
+          </div>
         ))}
-        {props.tasks.length === 0 && <li className="muted">Aún no hay publicaciones.</li>}
-      </ul>
+      </div>
+
+      {props.tasks.length === 0 ? (
+        <p className="empty pad">Aún no hay publicaciones.</p>
+      ) : (
+        <ul className="task-list">
+          {props.tasks.map((t) => (
+            <li key={t.id} className={`task ${t.status}`}>
+              <div className="task-main">
+                <div className="task-title">
+                  <span className="mono">{shortId(t.id)}</span>
+                  <span className="sep">·</span>
+                  <span className="truncate">{t.groups?.name ?? 'Grupo eliminado'}</span>
+                </div>
+                <div className="task-desc mono">
+                  {t.status === 'done' ? `Publicada: ${fmt(t.done_at)}` : `Programada: ${fmt(t.scheduled_at)}`}
+                  {t.attempts > 1 && ` · ${t.attempts} intentos`}
+                </div>
+                {t.error && <div className="task-desc err">{t.error}</div>}
+              </div>
+              <StatusBadge status={t.status} />
+            </li>
+          ))}
+        </ul>
+      )}
     </section>
   );
 }
+
+/* ---------- Conexión ---------- */
 
 function Connection(props: { config: Config; onSave: (c: Config) => void }) {
   const [backendUrl, setBackendUrl] = useState(props.config.backendUrl);
   const [apiKey, setApiKey] = useState(props.config.apiKey);
 
   return (
-    <section>
-      <h2>Conexión con el backend</h2>
-      <label htmlFor="url">URL del backend</label>
-      <input
-        id="url"
-        placeholder="http://localhost:3000"
-        value={backendUrl}
-        onChange={(e) => setBackendUrl(e.target.value)}
-      />
-      <label htmlFor="key">Clave de API</label>
-      <input id="key" type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} />
-      <button
-        className="primary"
-        disabled={!backendUrl.trim() || !apiKey.trim()}
-        onClick={() => props.onSave({ backendUrl: backendUrl.trim(), apiKey: apiKey.trim() })}
-      >
-        Guardar
-      </button>
+    <section className="card narrow-sm">
+      <div className="card-head">
+        <div>
+          <h2>Conexión con el backend</h2>
+          <p className="sub">Se guarda solo en este navegador y se envía en la cabecera x-api-key</p>
+        </div>
+      </div>
+      <div className="card-body">
+        <label className="field">
+          <span>URL del backend</span>
+          <input
+            id="url"
+            placeholder="http://localhost:3000"
+            value={backendUrl}
+            onChange={(e) => setBackendUrl(e.target.value)}
+          />
+        </label>
+        <label className="field">
+          <span>Clave de API</span>
+          <input id="key" type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} />
+        </label>
+      </div>
+      <div className="card-foot">
+        <button
+          className="btn btn-primary"
+          disabled={!backendUrl.trim() || !apiKey.trim()}
+          onClick={() => props.onSave({ backendUrl: backendUrl.trim(), apiKey: apiKey.trim() })}
+        >
+          Guardar
+        </button>
+      </div>
     </section>
   );
 }
