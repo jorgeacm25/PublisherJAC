@@ -10,6 +10,9 @@ async function ensureAlarm() {
   const existing = await chrome.alarms.get(ALARM);
   if (!existing) chrome.alarms.create(ALARM, { periodInMinutes: 0.5 });
 }
+// Al pulsar el icono de la extensión se abre su página en una pestaña (o se enfoca si ya está abierta)
+chrome.action.onClicked.addListener(() => chrome.runtime.openOptionsPage());
+
 chrome.runtime.onInstalled.addListener(ensureAlarm);
 chrome.runtime.onStartup.addListener(ensureAlarm);
 ensureAlarm();

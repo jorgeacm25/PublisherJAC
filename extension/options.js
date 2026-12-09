@@ -51,3 +51,13 @@ $('save').addEventListener('click', async () => {
 });
 
 $('test').addEventListener('click', testConnection);
+
+// Abre el panel web (la misma URL del backend) en una pestaña nueva
+$('openPanel').addEventListener('click', () => {
+  const url = normalizeUrl($('backendUrl').value);
+  if (!url) {
+    showStatus(false, '✗ Escribe primero la URL del backend: es la dirección del panel.');
+    return;
+  }
+  chrome.tabs.create({ url });
+});
