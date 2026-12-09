@@ -12,8 +12,8 @@ Crea una publicación una vez y se publica en varios grupos de Facebook en horar
 ## Flujo
 
 1. En el panel escribes la publicación y eliges los grupos.
-2. El backend crea una tarea por grupo con horas aleatorias y separadas.
-3. La extensión pregunta cada minuto si hay una tarea vencida.
+2. Eliges el ritmo y el backend crea una tarea por grupo, de una en una, con esperas aleatorias entre ellas.
+3. La extensión pregunta cada 30 segundos si hay una tarea vencida.
 4. Si la hay, abre el grupo en una pestaña, escribe el texto, adjunta las imágenes, publica y reporta el resultado.
 
 ## Imágenes
@@ -27,12 +27,13 @@ Crea una publicación una vez y se publica en varios grupos de Facebook en horar
   (o pegándolas si ese botón no aparece). Si Facebook no muestra las vistas previas, **no publica** y la
   tarea falla, para no salir solo con el texto. Si eso pasa, revisa los textos de `PHOTO_BUTTON_LABELS`
   en `extension/content.js`.
-- Tras actualizar la extensión, recárgala en `chrome://extensions` (versión 0.2.0).
+- Tras actualizar la extensión, recárgala en `chrome://extensions` (versión 0.3.0 o posterior).
 
 ## Despliegue en Railway
 
 El proyecto `fb-publisher` ya tiene un Postgres y un servicio `app` con las variables configuradas
-(`DATABASE_URL`, `API_KEY`, `MAX_PER_DAY`, `MIN_GAP_MIN`, `MAX_GAP_MIN`). Falta conectar este repositorio:
+(`DATABASE_URL`, `API_KEY`, `MAX_PER_DAY`, `MIN_GAP_MIN`, `MAX_GAP_MIN`). Si `MAX_PER_DAY` está en Railway,
+manda sobre el valor por defecto: súbelo allí para publicar en más de 10 grupos al día. Falta conectar este repositorio:
 
 1. Sube este código a un repositorio de GitHub.
 2. En Railway, servicio `app` → Settings → Source → conecta el repositorio. Railway detecta el `Dockerfile` en la raíz.
@@ -50,13 +51,26 @@ El proyecto `fb-publisher` ya tiene un Postgres y un servicio `app` con las vari
 - Backend: copia `backend/.env.example` a `backend/.env` y ejecuta `npm install && npm run dev` en `backend/`.
 - Panel: `npm install && npm run dev` en `web/`.
 
+## Ritmo de publicación
+
+Al programar, el panel deja elegir la espera aleatoria entre un grupo y el siguiente:
+
+| Ritmo | Espera entre grupos | 20 grupos tardan aprox. |
+|---|---|---|
+| Rápido (por defecto) | 30 s – 3 min | 50 min |
+| Normal | 5 – 15 min | 3 h 30 min |
+| Seguro | `MIN_GAP_MIN`–`MAX_GAP_MIN` (15 – 40 min) | 9 h |
+
+El ritmo por defecto se cambia con `DEFAULT_PACE` (`fast`, `normal` o `safe`). Las publicaciones salen
+siempre de una en una, nunca a la vez. Publicar el mismo texto en muchos grupos muy seguido es lo que
+Facebook suele marcar como spam: usa variantes por grupo o un ritmo más lento si la cuenta es importante.
+
 ## Límites de seguridad
 
-- Máximo 10 publicaciones por día (`MAX_PER_DAY`), contando el día en la hora local
+- Máximo 30 publicaciones por día (`MAX_PER_DAY`), contando el día en la hora local
   (`TIMEZONE`, por defecto `America/Havana`). Al llenarse, sigue al día siguiente a las 9:00 (`DAY_START_HOUR`).
-- Separación aleatoria de 15 a 40 minutos entre publicaciones, también entre publicaciones
-  programadas por separado. Aunque haya tareas atrasadas (Chrome cerrado), nunca se abren dos grupos
-  con menos de `MIN_GAP_MIN` minutos.
+- La espera del ritmo elegido se respeta también entre publicaciones programadas por separado y aunque
+  haya tareas atrasadas (Chrome cerrado): nunca se abre otro grupo antes de la espera mínima.
 - Una sola publicación a la vez.
 - Si la extensión empieza una publicación y no confirma el resultado en 10 minutos, la tarea queda
   como fallida («no confirmó») en vez de reintentarse, para no publicar dos veces. Revisa el grupo en

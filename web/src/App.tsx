@@ -5,6 +5,9 @@ import {
   saveConfig,
   type Config,
   type Group,
+  type AppConfig,
+  type Pace,
+  type PaceInfo,
   type Task,
   type UploadedImage,
 } from './api';
@@ -14,9 +17,28 @@ type Tab = 'publicar' | 'grupos' | 'estado' | 'conexion';
 const APP_VERSION = 'v0.1.0';
 const OPERATOR_NAME = 'Jorge Ariel';
 const REFRESH_MS = 30_000;
-// Deben coincidir con MAX_PER_DAY / MIN_GAP_MIN / MAX_GAP_MIN del backend (solo se muestran)
-const MAX_PER_DAY = 10;
-const GAP_LABEL = '15–40 min';
+// Valores por defecto hasta que llega /config del backend (o si el backend es anterior)
+const FALLBACK_CONFIG: AppConfig = {
+  maxPerDay: 30,
+  maxImagesPerPost: 4,
+  timeZone: 'America/Havana',
+  defaultPace: 'fast',
+  paces: {
+    fast: { label: 'Rápido', minSec: 30, maxSec: 180 },
+    normal: { label: 'Normal', minSec: 300, maxSec: 900 },
+    safe: { label: 'Seguro', minSec: 900, maxSec: 2400 },
+  },
+};
+
+const fmtSecs = (s: number) => (s < 60 ? `${s} s` : s < 3600 ? `${Math.round(s / 60)} min` : `${Math.round(s / 360) / 10} h`);
+const paceRange = (p: PaceInfo) => `${fmtSecs(p.minSec)}–${fmtSecs(p.maxSec)}`;
+
+/** Duración aproximada de una tanda: esperas medias entre grupos + ~1 min por publicación. */
+function estimateTotal(count: number, p: PaceInfo) {
+  if (count === 0) return '';
+  const secs = (count - 1) * ((p.minSec + p.maxSec) / 2) + count * 60;
+  return fmtSecs(Math.max(60, Math.round(secs)));
+}
 const DRAFT_KEY = 'fb-publisher-draft';
 // Deben coincidir con el backend (MAX_IMAGES_PER_POST y MAX_IMAGE_BYTES)
 const MAX_IMAGES = 4;
@@ -135,6 +157,7 @@ export default function App() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [error, setError] = useState('');
   const [lastRefresh, setLastRefresh] = useState<number | null>(null);
+  const [appConfig, setAppConfig] = useState<AppConfig>(FALLBACK_CONFIG);
 
   const refreshGroups = useCallback(async () => {
     try {
@@ -159,6 +182,10 @@ export default function App() {
     if (!configured) return;
     refreshGroups();
     refreshTasks();
+    api
+      .config()
+      .then(setAppConfig)
+      .catch(() => setAppConfig(FALLBACK_CONFIG));
     const id = setInterval(refreshTasks, REFRESH_MS);
     return () => clearInterval(id);
   }, [configured, refreshGroups, refreshTasks]);
@@ -222,14 +249,15 @@ export default function App() {
             <Compose
               groups={groups.filter((g) => g.active)}
               disabled={!configured}
+              config={appConfig}
               uploadImage={api.uploadImage}
-              onCreate={async (content, ids, variants, imageUrls) => {
-                await api.createPost(content, ids, variants, imageUrls);
+              onCreate={async (content, ids, variants, imageUrls, pace) => {
+                await api.createPost(content, ids, variants, imageUrls, pace);
                 await refreshTasks();
                 setTab('estado');
               }}
             />
-            <Queue tasks={tasks} lastRefresh={lastRefresh} onRefresh={refreshTasks} onSeeAll={() => setTab('estado')} />
+            <Queue tasks={tasks} maxPerDay={appConfig.maxPerDay} lastRefresh={lastRefresh} onRefresh={refreshTasks} onSeeAll={() => setTab('estado')} />
           </div>
         )}
 
@@ -289,12 +317,14 @@ function loadDraft(): Draft | null {
 function Compose(props: {
   groups: Group[];
   disabled: boolean;
+  config: AppConfig;
   uploadImage: (file: File) => Promise<UploadedImage>;
   onCreate: (
     content: string,
     groupIds: string[],
     variants: Record<string, string>,
     imageUrls: string[],
+    pace: Pace,
   ) => Promise<void>;
 }) {
   const draft = useMemo(loadDraft, []);
@@ -309,6 +339,11 @@ function Compose(props: {
   const [note, setNote] = useState('');
   const textRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  // null = el ritmo por defecto del backend (llega con /config)
+  const [paceChoice, setPaceChoice] = useState<Pace | null>(null);
+  const pace = paceChoice ?? props.config.defaultPace;
+  const paceInfo = props.config.paces[pace];
+  const { maxPerDay } = props.config;
   const [dragging, setDragging] = useState(false);
   const [images, setImages] = useState<Attachment[]>(() =>
     (draft?.images ?? []).slice(0, MAX_IMAGES).map((url, i) => ({
@@ -411,7 +446,7 @@ function Compose(props: {
       const ids = [...validSelected];
       const used: Record<string, string> = {};
       for (const id of ids) if (variants[id]?.trim()) used[id] = variants[id];
-      await props.onCreate(content, ids, used, readyUrls);
+      await props.onCreate(content, ids, used, readyUrls, pace);
       setContent('');
       setSelected(new Set());
       setVariants({});
@@ -594,6 +629,37 @@ function Compose(props: {
           </ul>
         )}
 
+        <div className="pace">
+          <div className="pace-head">
+            <h3>Ritmo de publicación</h3>
+            <span className="muted small">Espera aleatoria entre un grupo y el siguiente; salen de una en una</span>
+          </div>
+          <div className="segmented" role="radiogroup" aria-label="Ritmo de publicación">
+            {(Object.keys(props.config.paces) as Pace[]).map((id) => {
+              const p = props.config.paces[id];
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  role="radio"
+                  aria-checked={pace === id}
+                  className={`seg ${pace === id ? 'on' : ''}`}
+                  onClick={() => setPaceChoice(id)}
+                >
+                  <strong>{p.label}</strong>
+                  <span className="mono">{paceRange(p)}</span>
+                </button>
+              );
+            })}
+          </div>
+          {pace === 'fast' && validSelected.size > 5 && (
+            <p className="pace-warn small">
+              Publicar el mismo texto en muchos grupos tan seguido es lo que Facebook suele marcar como spam. Usa
+              variantes por grupo o un ritmo más lento si la cuenta es importante.
+            </p>
+          )}
+        </div>
+
         <div className={`panel ${showVariants ? 'open' : ''}`}>
           <button
             type="button"
@@ -602,7 +668,7 @@ function Compose(props: {
             onClick={() => setShowVariants((v) => !v)}
           >
             <span className="ico accent">{Icon.send}</span>
-            <span className="panel-title">Variantes por grupo e intervalos</span>
+            <span className="panel-title">Variantes por grupo</span>
             <span className="panel-meta">
               {variantCount > 0 ? `${variantCount} variante(s)` : 'Texto original'}
             </span>
@@ -610,8 +676,8 @@ function Compose(props: {
           </button>
           <div className="panel-body">
             <p className="muted small">
-              Cambiar el texto por grupo es recomendable para evitar bloqueos. Cada publicación sale con un hueco
-              aleatorio de {GAP_LABEL} y un máximo de {MAX_PER_DAY} al día.
+              Cambiar el texto por grupo es recomendable para evitar bloqueos. Con el ritmo {paceInfo.label}, cada
+              grupo espera entre {paceRange(paceInfo)} tras el anterior, con un máximo de {maxPerDay} al día.
             </p>
             {showVariants &&
               (selectedGroups.length === 0 ? (
@@ -654,7 +720,10 @@ function Compose(props: {
         </div>
         <p className="foot-note">
           {note ||
-            `${validSelected.size} tarea(s) en cola con huecos aleatorios de ${GAP_LABEL} (máx. ${MAX_PER_DAY}/día). Chrome debe seguir abierto con la extensión.`}
+            `${validSelected.size} tarea(s), una a una con esperas aleatorias de ${paceRange(paceInfo)}` +
+              (validSelected.size ? ` · aprox. ${estimateTotal(Math.min(validSelected.size, maxPerDay), paceInfo)} en total` : '') +
+              (validSelected.size > maxPerDay ? `; pasadas ${maxPerDay} siguen mañana` : '') +
+              '. Chrome debe seguir abierto con la extensión.'}
         </p>
       </div>
     </section>
@@ -700,7 +769,14 @@ function StatusBadge({ status }: { status: Task['status'] }) {
   );
 }
 
-function Queue(props: { tasks: Task[]; lastRefresh: number | null; onRefresh: () => void; onSeeAll: () => void }) {
+function Queue(props: {
+  tasks: Task[];
+  maxPerDay: number;
+  lastRefresh: number | null;
+  onRefresh: () => void;
+  onSeeAll: () => void;
+}) {
+  const MAX_PER_DAY = props.maxPerDay;
   const now = useNow();
   const active = props.tasks
     .filter((t) => t.status === 'pending' || t.status === 'running')

@@ -1,10 +1,10 @@
-// Service worker: consulta tareas vencidas y las ejecuta una a una.
+// Service worker: consulta tareas vencidas cada 30 s (mínimo de Chrome) y las ejecuta una a una.
 
 const ALARM = 'poll-tasks';
 let busy = false;
 
-chrome.runtime.onInstalled.addListener(() => chrome.alarms.create(ALARM, { periodInMinutes: 1 }));
-chrome.runtime.onStartup.addListener(() => chrome.alarms.create(ALARM, { periodInMinutes: 1 }));
+chrome.runtime.onInstalled.addListener(() => chrome.alarms.create(ALARM, { periodInMinutes: 0.5 }));
+chrome.runtime.onStartup.addListener(() => chrome.alarms.create(ALARM, { periodInMinutes: 0.5 }));
 chrome.alarms.onAlarm.addListener((a) => a.name === ALARM && poll());
 
 async function getConfig() {

@@ -10,9 +10,12 @@ import { assertTimeZone, buildSchedule, type ScheduleOptions } from './schedule.
 const {
   PORT = '3000',
   API_KEY,
-  MAX_PER_DAY = '10',
+  MAX_PER_DAY = '30',
+  // Ritmo «Seguro»: separación aleatoria entre publicaciones (minutos)
   MIN_GAP_MIN = '15',
   MAX_GAP_MIN = '40',
+  // Ritmo que usa el panel si no se elige otro: fast | normal | safe
+  DEFAULT_PACE = 'fast',
   // Zona horaria en la que se cuentan los días del cupo
   TIMEZONE = 'America/Havana',
   // Hora local a la que empieza el día siguiente cuando se llena el cupo
@@ -30,13 +33,24 @@ const STALE_RUNNING_MIN = 10;
 const STALE_ERROR =
   'La extensión no confirmó el resultado. Revisa en Facebook si se publicó antes de volver a programarla.';
 
-const scheduleOptions: ScheduleOptions = {
+// Ritmos que se eligen en el panel al programar cada publicación (esperas en segundos)
+const PACES = {
+  fast: { label: 'Rápido', minSec: 30, maxSec: 180 },
+  normal: { label: 'Normal', minSec: 5 * 60, maxSec: 15 * 60 },
+  safe: { label: 'Seguro', minSec: Math.round(minGapMs / 1000), maxSec: Math.round(maxGapMs / 1000) },
+} as const;
+type Pace = keyof typeof PACES;
+const PACE_IDS = Object.keys(PACES) as [Pace, ...Pace[]];
+if (!PACE_IDS.includes(DEFAULT_PACE as Pace)) throw new Error(`DEFAULT_PACE debe ser uno de: ${PACE_IDS.join(', ')}`);
+const defaultPace = DEFAULT_PACE as Pace;
+
+const scheduleOptionsFor = (pace: Pace): ScheduleOptions => ({
   timeZone: TIMEZONE,
   maxPerDay,
-  minGapMs,
-  maxGapMs,
+  minGapMs: PACES[pace].minSec * 1000,
+  maxGapMs: PACES[pace].maxSec * 1000,
   dayStartHour: Number(DAY_START_HOUR),
-};
+});
 
 const app = express();
 app.use(cors());
@@ -109,6 +123,11 @@ app.get(
   }),
 );
 
+// --- Configuración que muestra el panel ---
+api.get('/config', (_req, res) =>
+  res.json({ maxPerDay, maxImagesPerPost: MAX_IMAGES_PER_POST, timeZone: TIMEZONE, defaultPace, paces: PACES }),
+);
+
 // --- Grupos ---
 api.get(
   '/groups',
@@ -169,6 +188,8 @@ const postSchema = z.object({
   groupIds: z.array(z.string().uuid()).min(1),
   // Texto distinto por grupo (opcional): { [groupId]: 'texto' }
   variants: z.record(z.string()).default({}),
+  // Espera aleatoria entre los grupos de esta publicación
+  pace: z.enum(PACE_IDS).default(defaultPace),
 });
 
 const randomBetween = (min: number, max: number) => min + Math.random() * (max - min);
@@ -181,7 +202,7 @@ api.post(
   wrap(async (req, res) => {
     const parsed = postSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
-    const { content, imageUrls, groupIds, variants } = parsed.data;
+    const { content, imageUrls, groupIds, variants, pace } = parsed.data;
 
     // Orden aleatorio de grupos para no seguir siempre el mismo patrón
     const shuffled = [...groupIds].sort(() => Math.random() - 0.5);
@@ -208,15 +229,16 @@ api.post(
          group by 1`,
         [TIMEZONE],
       );
-      const schedule = buildSchedule(shuffled.length, scheduleOptions, {
+      const schedule = buildSchedule(shuffled.length, scheduleOptionsFor(pace), {
         now: new Date(),
         anchor: anchorRows[0].anchor ? new Date(anchorRows[0].anchor) : null,
         usedByDay: Object.fromEntries(dayRows.map((r: { day: string; n: number }) => [r.day, r.n])),
       });
 
       const { rows: postRows } = await client.query(
-        'insert into posts (content, image_urls) values ($1, $2) returning *',
-        [content, imageUrls],
+        `insert into posts (content, image_urls, min_gap_sec, max_gap_sec)
+         values ($1, $2, $3, $4) returning *`,
+        [content, imageUrls, PACES[pace].minSec, PACES[pace].maxSec],
       );
       const post = postRows[0];
       const tasks = [];
@@ -288,26 +310,40 @@ api.get(
            and coalesce(done_at, started_at) >= date_trunc('day', now() at time zone $1) at time zone $1`,
         [TIMEZONE, STALE_ERROR],
       );
-      // Hueco mínimo desde la última vez que se abrió un grupo, aunque haya tareas atrasadas
-      // (por ejemplo, si Chrome estuvo cerrado) o sean de publicaciones distintas
-      const { rows: recent } = await client.query(
-        `select 1 from tasks where started_at > now() - ($1 || ' milliseconds')::interval limit 1`,
-        [minGapMs],
+      if (running.length || quota[0].n >= maxPerDay) {
+        await client.query('commit');
+        return res.json({ task: null });
+      }
+
+      // Siguiente tarea vencida y la espera mínima de su publicación
+      // (las publicaciones anteriores a los ritmos no la tienen y usan la del ritmo «Seguro»)
+      const { rows: next } = await client.query(
+        `select t.id, coalesce(p.min_gap_sec, $1)::int as gap_sec
+         from tasks t
+         join groups g on g.id = t.group_id
+         join posts p on p.id = t.post_id
+         where t.status = 'pending' and t.scheduled_at <= now() and g.active
+         order by t.scheduled_at limit 1`,
+        [PACES.safe.minSec],
       );
-      if (running.length || recent.length || quota[0].n >= maxPerDay) {
+      // Espera mínima desde la última vez que se abrió un grupo, aunque haya tareas atrasadas
+      // (por ejemplo, si Chrome estuvo cerrado) o sean de publicaciones distintas
+      const { rows: recent } = next[0]
+        ? await client.query(
+            `select 1 from tasks where started_at > now() - make_interval(secs => $1) limit 1`,
+            [next[0].gap_sec],
+          )
+        : { rows: [] };
+      if (!next[0] || recent.length) {
         await client.query('commit');
         return res.json({ task: null });
       }
 
       const { rows } = await client.query(
         `update tasks set status = 'running', attempts = attempts + 1, started_at = now()
-         where id = (
-           select t.id from tasks t
-           join groups g on g.id = t.group_id
-           where t.status = 'pending' and t.scheduled_at <= now() and g.active
-           order by t.scheduled_at limit 1
-         )
+         where id = $1
          returning id, group_id, post_id, content_variant`,
+        [next[0].id],
       );
       await client.query('commit');
       if (!rows[0]) return res.json({ task: null });
