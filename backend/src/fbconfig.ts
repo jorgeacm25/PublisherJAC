@@ -47,7 +47,7 @@ export const DEFAULT_FB_CONFIG: FbConfig = {
   errorTexts: ['no se pudo publicar', 'algo salió mal', 'inténtalo de nuevo', "couldn't post", 'something went wrong', 'try again'],
   selectors: {
     dialog: '[role="dialog"]',
-    textbox: '[role="textbox"][contenteditable="true"]',
+    textbox: '[role="textbox"][contenteditable="true"], [contenteditable="true"][data-lexical-editor="true"]',
     notices: '[role="alert"], [role="status"], [aria-live="polite"], [aria-live="assertive"]',
   },
 };
