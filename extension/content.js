@@ -20,7 +20,7 @@ const DEFAULT_CONFIG = {
   errorTexts: ['no se pudo publicar', 'algo salió mal', 'inténtalo de nuevo', "couldn't post", 'something went wrong', 'try again'],
   selectors: {
     dialog: '[role="dialog"]',
-    textbox: '[role="textbox"][contenteditable="true"]',
+    textbox: '[role="textbox"][contenteditable="true"], [contenteditable="true"][data-lexical-editor="true"]',
     notices: '[role="alert"], [role="status"], [aria-live="polite"], [aria-live="assertive"]',
   },
 };
@@ -56,9 +56,66 @@ function findOpenComposerButton(cfg) {
   return null;
 }
 
-const findDialog = (cfg) => document.querySelector(cfg.selectors.dialog);
-const findTextbox = (cfg, dialog) => dialog.querySelector(cfg.selectors.textbox);
 const labelOf = (b) => norm(b.getAttribute('aria-label') || b.innerText);
+
+/** Visible en pantalla (Facebook deja en la página muchas ventanas y campos ocultos). */
+function isVisible(el) {
+  if (!el || !document.contains(el)) return false;
+  const r = el.getBoundingClientRect();
+  const st = getComputedStyle(el);
+  return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+}
+
+/** Hay un botón «Publicar» (aunque esté desactivado porque aún no hay texto). */
+function hasPostButton(cfg, root) {
+  for (const b of root.querySelectorAll('[role="button"], button')) {
+    if (cfg.postButtonLabels.includes(labelOf(b))) return true;
+  }
+  return false;
+}
+
+/** La ventana de publicar que contiene este campo de texto. */
+function containerFor(cfg, box) {
+  const d = box.closest(cfg.selectors.dialog);
+  if (d && isVisible(d)) return d;
+  // Sin ventana marcada como diálogo: el contenedor más cercano que tenga el botón «Publicar»
+  let el = box.parentElement;
+  for (let i = 0; el && i < 25; i++, el = el.parentElement) {
+    if (hasPostButton(cfg, el)) return el;
+  }
+  return null;
+}
+
+/**
+ * Busca el campo de texto visible de la ventana de publicar recién abierta y su ventana.
+ * No se fía de «la primera ventana» de la página: Facebook tiene varias ocultas (chat, menús…).
+ * Prefiere los campos que no existían antes de pulsar el botón.
+ */
+function findComposer(cfg, before) {
+  const boxes = [...document.querySelectorAll(cfg.selectors.textbox)].filter(isVisible);
+  const candidates = [...boxes.filter((b) => !before.has(b)).reverse(), ...boxes.filter((b) => before.has(b)).reverse()];
+  for (const box of candidates) {
+    const dialog = containerFor(cfg, box);
+    if (dialog) return { dialog, textbox: box };
+  }
+  return null;
+}
+
+/** Qué hay en la página cuando no aparece el campo de texto, para el registro. */
+function composerDiagnostics(cfg) {
+  const dialogs = [...document.querySelectorAll(cfg.selectors.dialog)];
+  const boxes = [...document.querySelectorAll(cfg.selectors.textbox)];
+  const editables = [...document.querySelectorAll('[contenteditable="true"]')].filter(isVisible);
+  const first = editables[0];
+  const hint = first
+    ? ` Primer editable visible: role=${first.getAttribute('role') || '—'}, aria-label=«${(first.getAttribute('aria-label') || '').slice(0, 60)}».`
+    : '';
+  return (
+    `ventanas: ${dialogs.length} (${dialogs.filter(isVisible).length} visibles), ` +
+    `campos de texto: ${boxes.length} (${boxes.filter(isVisible).length} visibles), editables visibles: ${editables.length}.` +
+    hint
+  );
+}
 
 function findPostButton(cfg, dialog) {
   for (const b of dialog.querySelectorAll('[role="button"], button')) {
@@ -166,13 +223,13 @@ async function verify(cfg, dialog, beforeText) {
   // 1) La ventana debe cerrarse; si Facebook muestra un error dentro, se informa
   const closeDeadline = Date.now() + 25000;
   while (Date.now() < closeDeadline) {
-    if (!document.contains(dialog)) break;
+    if (!isVisible(dialog)) break;
     const inDialog = norm(dialog.innerText);
     const err = cfg.errorTexts.find((t) => inDialog.includes(t));
     if (err) throw new StepError('click_post', `Facebook mostró un error: «${snippet(inDialog, err)}»`);
     await sleep(500);
   }
-  if (document.contains(dialog)) {
+  if (isVisible(dialog)) {
     throw new StepError('click_post', 'Facebook no confirmó la publicación (la ventana sigue abierta)');
   }
 
@@ -219,14 +276,20 @@ async function publish(text, images, cfg, log, dryRun) {
     );
   }
   const openerText = norm(opener.innerText).slice(0, 40);
+  const before = new Set(document.querySelectorAll(cfg.selectors.textbox));
   opener.click();
 
-  const dialog = await waitFor(() => findDialog(cfg), 10000);
-  if (!dialog) throw new StepError('open_composer', 'No se abrió la ventana de publicación');
-  log('open_composer', 'ok', `Ventana abierta con «${openerText}»`);
-
-  const textbox = await waitFor(() => findTextbox(cfg, dialog), 10000);
-  if (!textbox) throw new StepError('type_text', 'No se encontró el campo de texto en la ventana');
+  const composer = await waitFor(() => findComposer(cfg, before), 15000);
+  if (!composer) {
+    throw new StepError(
+      'open_composer',
+      `Se pulsó «${openerText}» pero no apareció el campo de texto de la ventana de publicar (${composerDiagnostics(cfg)}) ` +
+        'Si Facebook cambió el campo, ajusta «Cuadro de texto» en Conexión → Textos de Facebook → Selectores avanzados.',
+    );
+  }
+  const { dialog, textbox } = composer;
+  const where = dialog.getAttribute('aria-label') ? ` («${dialog.getAttribute('aria-label').slice(0, 40)}»)` : '';
+  log('open_composer', 'ok', `Ventana abierta con «${openerText}»${where}`);
   textbox.focus();
   await human(500, 1200);
 
