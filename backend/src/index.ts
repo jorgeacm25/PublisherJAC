@@ -60,6 +60,55 @@ const wrap =
   (req: Request, res: Response, next: NextFunction) =>
     fn(req, res).catch(next);
 
+// --- Imágenes ---
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_IMAGES_PER_POST = 4;
+
+/** Tipo real de la imagen según sus primeros bytes (no se confía en la cabecera). */
+function sniffImage(b: Buffer): string | null {
+  if (b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+  if (b.length > 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])))
+    return 'image/png';
+  if (b.length > 6 && ['GIF87a', 'GIF89a'].includes(b.subarray(0, 6).toString('latin1'))) return 'image/gif';
+  if (b.length > 12 && b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WEBP')
+    return 'image/webp';
+  return null;
+}
+
+// Subida: el cuerpo es el archivo tal cual (Content-Type: image/...)
+api.post(
+  '/images',
+  express.raw({ type: 'image/*', limit: MAX_IMAGE_BYTES }),
+  wrap(async (req, res) => {
+    const body = req.body;
+    if (!Buffer.isBuffer(body) || body.length === 0) {
+      return res.status(400).json({ error: 'Envía el archivo de imagen en el cuerpo (Content-Type: image/...)' });
+    }
+    const mime = sniffImage(body);
+    if (!mime) return res.status(415).json({ error: 'Formato no admitido: usa JPG, PNG, WEBP o GIF' });
+    const { rows } = await pool.query(
+      'insert into images (mime, size, data) values ($1, $2, $3) returning id',
+      [mime, body.length, body],
+    );
+    res.status(201).json({ id: rows[0].id, path: `/images/${rows[0].id}`, mime, size: body.length });
+  }),
+);
+
+// Descarga pública: el id es un UUID imposible de adivinar y la imagen se va a publicar en Facebook.
+// Es pública para que el panel pueda mostrarla en <img> (que no envía x-api-key).
+app.get(
+  '/images/:id',
+  wrap(async (req, res) => {
+    if (!z.string().uuid().safeParse(req.params.id).success) return res.status(404).end();
+    const { rows } = await pool.query('select mime, data from images where id = $1', [req.params.id]);
+    if (!rows[0]) return res.status(404).end();
+    res.set('Content-Type', rows[0].mime);
+    res.set('Cache-Control', 'public, max-age=31536000, immutable');
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.send(rows[0].data);
+  }),
+);
+
 // --- Grupos ---
 api.get(
   '/groups',
@@ -116,7 +165,7 @@ api.patch(
 // --- Publicaciones: crea el post y una tarea por grupo con horas escalonadas ---
 const postSchema = z.object({
   content: z.string().min(1),
-  imageUrls: z.array(z.string().url()).default([]),
+  imageUrls: z.array(z.string().url()).max(MAX_IMAGES_PER_POST).default([]),
   groupIds: z.array(z.string().uuid()).min(1),
   // Texto distinto por grupo (opcional): { [groupId]: 'texto' }
   variants: z.record(z.string()).default({}),
@@ -333,7 +382,12 @@ app.use(express.static(publicDir));
 
 app.use(api);
 
-app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+app.use((err: Error & { type?: string; status?: number }, _req: Request, res: Response, _next: NextFunction) => {
+  // Errores al leer el cuerpo (demasiado grande, JSON mal formado): son del cliente, no del servidor
+  if (err.type === 'entity.too.large') {
+    return res.status(413).json({ error: `El archivo supera el máximo de ${MAX_IMAGE_BYTES / 1024 / 1024} MB` });
+  }
+  if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'Cuerpo de la petición no válido' });
   console.error(err);
   res.status(500).json({ error: 'Error interno del servidor' });
 });

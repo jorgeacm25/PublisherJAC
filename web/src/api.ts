@@ -11,6 +11,8 @@ export type Task = {
   posts: { content: string } | null;
 };
 
+export type UploadedImage = { id: string; url: string };
+
 export type Config = { backendUrl: string; apiKey: string };
 
 const KEY = 'fb-publisher-config';
@@ -66,10 +68,24 @@ export function createApi(config: Config) {
     setGroupActive: (id: string, active: boolean) =>
       request<Group>(`/groups/${id}`, { method: 'PATCH', body: JSON.stringify({ active }) }),
     tasks: () => request<Task[]>('/tasks'),
-    createPost: (content: string, groupIds: string[], variants: Record<string, string>) =>
+    createPost: (
+      content: string,
+      groupIds: string[],
+      variants: Record<string, string>,
+      imageUrls: string[] = [],
+    ) =>
       request('/posts', {
         method: 'POST',
-        body: JSON.stringify({ content, groupIds, variants, imageUrls: [] }),
+        body: JSON.stringify({ content, groupIds, variants, imageUrls }),
       }),
+    /** Sube una imagen (el archivo va tal cual en el cuerpo) y devuelve su URL pública absoluta. */
+    uploadImage: async (file: File): Promise<UploadedImage> => {
+      const img = await request<{ id: string; path: string }>('/images', {
+        method: 'POST',
+        headers: { 'content-type': file.type || 'application/octet-stream' },
+        body: file,
+      });
+      return { id: img.id, url: `${base}${img.path}` };
+    },
   };
 }

@@ -14,7 +14,20 @@ Crea una publicación una vez y se publica en varios grupos de Facebook en horar
 1. En el panel escribes la publicación y eliges los grupos.
 2. El backend crea una tarea por grupo con horas aleatorias y separadas.
 3. La extensión pregunta cada minuto si hay una tarea vencida.
-4. Si la hay, abre el grupo en una pestaña, escribe el texto, publica y reporta el resultado.
+4. Si la hay, abre el grupo en una pestaña, escribe el texto, adjunta las imágenes, publica y reporta el resultado.
+
+## Imágenes
+
+- En el panel, «Añadir imágenes» (o arrastrarlas sobre el texto): hasta 4 por publicación, JPG, PNG, WEBP
+  o GIF de hasta 5 MB cada una. Se suben al momento y se guardan en Postgres (tabla `images`), así que no
+  hace falta un disco persistente en Railway.
+- Cada imagen queda en `/images/<id>`. Esa ruta es pública (sin clave) para que el panel pueda mostrarla;
+  el id es un UUID imposible de adivinar.
+- La extensión descarga las imágenes antes de abrir el grupo y las adjunta con el botón «Foto/video»
+  (o pegándolas si ese botón no aparece). Si Facebook no muestra las vistas previas, **no publica** y la
+  tarea falla, para no salir solo con el texto. Si eso pasa, revisa los textos de `PHOTO_BUTTON_LABELS`
+  en `extension/content.js`.
+- Tras actualizar la extensión, recárgala en `chrome://extensions` (versión 0.2.0).
 
 ## Despliegue en Railway
 

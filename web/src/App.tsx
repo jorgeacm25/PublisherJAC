@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { createApi, loadConfig, saveConfig, type Config, type Group, type Task } from './api';
+import {
+  createApi,
+  loadConfig,
+  saveConfig,
+  type Config,
+  type Group,
+  type Task,
+  type UploadedImage,
+} from './api';
 
 type Tab = 'publicar' | 'grupos' | 'estado' | 'conexion';
 
@@ -10,6 +18,10 @@ const REFRESH_MS = 30_000;
 const MAX_PER_DAY = 10;
 const GAP_LABEL = '15–40 min';
 const DRAFT_KEY = 'fb-publisher-draft';
+// Deben coincidir con el backend (MAX_IMAGES_PER_POST y MAX_IMAGE_BYTES)
+const MAX_IMAGES = 4;
+const MAX_IMAGE_MB = 5;
+const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
 const EMOJIS = ['😀', '😍', '🔥', '✅', '⭐', '🎉', '📦', '🚚', '🛵', '💰', '📍', '📞', '👉', '🙌', '💯', '🇨🇺'];
 
 const STATUS_LABEL: Record<Task['status'], string> = {
@@ -91,6 +103,18 @@ const Icon = {
     <svg viewBox="0 0 24 24" aria-hidden="true">
       <circle cx="12" cy="12" r="10" />
       <path d="M8 14s1.5 2 4 2 4-2 4-2M9 9h.01M15 9h.01" />
+    </svg>
+  ),
+  image: (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="3" y="3" width="18" height="18" rx="2" />
+      <circle cx="9" cy="9" r="2" />
+      <path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21" />
+    </svg>
+  ),
+  close: (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M18 6 6 18M6 6l12 12" />
     </svg>
   ),
   refresh: (
@@ -198,8 +222,9 @@ export default function App() {
             <Compose
               groups={groups.filter((g) => g.active)}
               disabled={!configured}
-              onCreate={async (content, ids, variants) => {
-                await api.createPost(content, ids, variants);
+              uploadImage={api.uploadImage}
+              onCreate={async (content, ids, variants, imageUrls) => {
+                await api.createPost(content, ids, variants, imageUrls);
                 await refreshTasks();
                 setTab('estado');
               }}
@@ -241,7 +266,16 @@ export default function App() {
 
 /* ---------- Compositor ---------- */
 
-type Draft = { content: string; selected: string[]; variants: Record<string, string> };
+type Draft = { content: string; selected: string[]; variants: Record<string, string>; images?: string[] };
+
+type Attachment = {
+  key: string;
+  name: string;
+  preview: string;
+  status: 'uploading' | 'ready' | 'error';
+  url?: string;
+  error?: string;
+};
 
 function loadDraft(): Draft | null {
   try {
@@ -255,7 +289,13 @@ function loadDraft(): Draft | null {
 function Compose(props: {
   groups: Group[];
   disabled: boolean;
-  onCreate: (content: string, groupIds: string[], variants: Record<string, string>) => Promise<void>;
+  uploadImage: (file: File) => Promise<UploadedImage>;
+  onCreate: (
+    content: string,
+    groupIds: string[],
+    variants: Record<string, string>,
+    imageUrls: string[],
+  ) => Promise<void>;
 }) {
   const draft = useMemo(loadDraft, []);
   const [content, setContent] = useState(draft?.content ?? '');
@@ -268,6 +308,60 @@ function Compose(props: {
   const [msg, setMsg] = useState('');
   const [note, setNote] = useState('');
   const textRef = useRef<HTMLTextAreaElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [dragging, setDragging] = useState(false);
+  const [images, setImages] = useState<Attachment[]>(() =>
+    (draft?.images ?? []).slice(0, MAX_IMAGES).map((url, i) => ({
+      key: `draft-${i}-${url}`,
+      name: `Imagen ${i + 1}`,
+      preview: url,
+      status: 'ready',
+      url,
+    })),
+  );
+
+  const uploading = images.some((i) => i.status === 'uploading');
+  const failedImages = images.some((i) => i.status === 'error');
+  const readyUrls = images.filter((i) => i.status === 'ready' && i.url).map((i) => i.url!);
+
+  function addFiles(list: FileList | File[]) {
+    setMsg('');
+    const files = [...list];
+    const room = MAX_IMAGES - images.length;
+    if (room <= 0) {
+      setMsg(`Máximo ${MAX_IMAGES} imágenes por publicación`);
+      return;
+    }
+    if (files.length > room) setMsg(`Solo se añadieron ${room}: el máximo es ${MAX_IMAGES} imágenes`);
+    for (const file of files.slice(0, room)) {
+      const key = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const base: Attachment = { key, name: file.name, preview: URL.createObjectURL(file), status: 'uploading' };
+      let problem = '';
+      if (!IMAGE_TYPES.includes(file.type)) problem = 'Formato no admitido (usa JPG, PNG, WEBP o GIF)';
+      else if (file.size > MAX_IMAGE_MB * 1024 * 1024) problem = `Supera ${MAX_IMAGE_MB} MB`;
+      if (problem) {
+        setImages((prev) => [...prev, { ...base, status: 'error', error: problem }]);
+        continue;
+      }
+      setImages((prev) => [...prev, base]);
+      props
+        .uploadImage(file)
+        .then((img) =>
+          setImages((prev) => prev.map((a) => (a.key === key ? { ...a, status: 'ready', url: img.url } : a))),
+        )
+        .catch((e: Error) =>
+          setImages((prev) => prev.map((a) => (a.key === key ? { ...a, status: 'error', error: e.message.replace(/^Error \d+: /, '') } : a))),
+        );
+    }
+  }
+
+  function removeImage(key: string) {
+    setImages((prev) => {
+      const gone = prev.find((a) => a.key === key);
+      if (gone?.preview.startsWith('blob:')) URL.revokeObjectURL(gone.preview);
+      return prev.filter((a) => a.key !== key);
+    });
+  }
 
   // Ignora selecciones del borrador de grupos que ya no están activos
   const validSelected = useMemo(
@@ -301,7 +395,7 @@ function Compose(props: {
 
   function saveDraft() {
     try {
-      const d: Draft = { content, selected: [...validSelected], variants };
+      const d: Draft = { content, selected: [...validSelected], variants, images: readyUrls };
       localStorage.setItem(DRAFT_KEY, JSON.stringify(d));
       setNote('Borrador guardado en este navegador');
     } catch {
@@ -317,10 +411,12 @@ function Compose(props: {
       const ids = [...validSelected];
       const used: Record<string, string> = {};
       for (const id of ids) if (variants[id]?.trim()) used[id] = variants[id];
-      await props.onCreate(content, ids, used);
+      await props.onCreate(content, ids, used, readyUrls);
       setContent('');
       setSelected(new Set());
       setVariants({});
+      for (const a of images) if (a.preview.startsWith('blob:')) URL.revokeObjectURL(a.preview);
+      setImages([]);
       try {
         localStorage.removeItem(DRAFT_KEY);
       } catch {
@@ -333,7 +429,8 @@ function Compose(props: {
     }
   }
 
-  const canSubmit = !busy && !props.disabled && content.trim() !== '' && validSelected.size > 0;
+  const canSubmit =
+    !busy && !uploading && !failedImages && !props.disabled && content.trim() !== '' && validSelected.size > 0;
 
   return (
     <section className="card">
@@ -345,7 +442,21 @@ function Compose(props: {
       </div>
 
       <div className="card-body">
-        <div className="composer">
+        <div
+          className={`composer ${dragging ? 'dragging' : ''}`}
+          onDragOver={(e) => {
+            if (!e.dataTransfer.types.includes('Files')) return;
+            e.preventDefault();
+            setDragging(true);
+          }}
+          onDragLeave={() => setDragging(false)}
+          onDrop={(e) => {
+            if (!e.dataTransfer.files.length) return;
+            e.preventDefault();
+            setDragging(false);
+            addFiles(e.dataTransfer.files);
+          }}
+        >
           <textarea
             id="content"
             ref={textRef}
@@ -358,6 +469,26 @@ function Compose(props: {
           <div className="composer-bar">
             <span className="mono muted">{content.length} caracteres</span>
             <div className="composer-actions">
+              <input
+                ref={fileRef}
+                type="file"
+                accept={IMAGE_TYPES.join(',')}
+                multiple
+                hidden
+                onChange={(e) => {
+                  if (e.target.files) addFiles(e.target.files);
+                  e.target.value = '';
+                }}
+              />
+              <button
+                type="button"
+                className="btn-chip"
+                disabled={images.length >= MAX_IMAGES}
+                onClick={() => fileRef.current?.click()}
+              >
+                <span className="ico img">{Icon.image}</span>
+                Añadir imágenes
+              </button>
               <div className="popover-wrap">
                 <button
                   type="button"
@@ -389,6 +520,33 @@ function Compose(props: {
             </div>
           </div>
         </div>
+
+        {images.length > 0 && (
+          <div className="attachments">
+            <ul className="thumbs">
+              {images.map((a) => (
+                <li key={a.key} className={`thumb ${a.status}`} title={a.error ?? a.name}>
+                  {a.status !== 'error' && <img src={a.preview} alt={a.name} />}
+                  {a.status === 'uploading' && <span className="thumb-state">Subiendo…</span>}
+                  {a.status === 'error' && <span className="thumb-state">{a.error}</span>}
+                  <button
+                    type="button"
+                    className="thumb-remove"
+                    aria-label={`Quitar ${a.name}`}
+                    onClick={() => removeImage(a.key)}
+                  >
+                    {Icon.close}
+                  </button>
+                </li>
+              ))}
+            </ul>
+            <p className="muted small">
+              Imágenes adjuntas ({images.length} / {MAX_IMAGES})
+              {uploading && ' · subiendo…'}
+              {failedImages && ' · quita las que tienen error para poder programar'}
+            </p>
+          </div>
+        )}
 
         <div className="section-head">
           <h3>
