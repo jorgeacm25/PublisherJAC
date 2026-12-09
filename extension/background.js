@@ -4,8 +4,15 @@
 const ALARM = 'poll-tasks';
 let busy = false;
 
-chrome.runtime.onInstalled.addListener(() => chrome.alarms.create(ALARM, { periodInMinutes: 0.5 }));
-chrome.runtime.onStartup.addListener(() => chrome.alarms.create(ALARM, { periodInMinutes: 0.5 }));
+// La alarma se crea al instalar, al abrir el navegador y cada vez que arranca el service worker
+// (por si se perdió). Así la extensión siempre consulta cada 30 s.
+async function ensureAlarm() {
+  const existing = await chrome.alarms.get(ALARM);
+  if (!existing) chrome.alarms.create(ALARM, { periodInMinutes: 0.5 });
+}
+chrome.runtime.onInstalled.addListener(ensureAlarm);
+chrome.runtime.onStartup.addListener(ensureAlarm);
+ensureAlarm();
 chrome.alarms.onAlarm.addListener((a) => {
   if (a.name !== ALARM) return;
   heartbeat();
@@ -20,8 +27,71 @@ async function getConfig() {
     'dryRun',
   ]);
   // Modo prueba activado por defecto: hay que desactivarlo a propósito en las opciones
-  return { backendUrl: (backendUrl || '').replace(/\/$/, ''), apiKey, enabled, dryRun: dryRun !== false };
+  return { backendUrl: normalizeUrl(backendUrl), apiKey: (apiKey || '').trim(), enabled, dryRun: dryRun !== false };
 }
+
+/** "app.up.railway.app/" → "https://app.up.railway.app" (sin barra final y con protocolo). */
+function normalizeUrl(u) {
+  let url = (u || '').trim().replace(/\/+$/, '');
+  if (url && !/^https?:\/\//i.test(url)) url = 'https://' + url;
+  return url;
+}
+
+/** Explica en palabras un fallo de conexión con el backend. */
+function describeError(err) {
+  if (err && err.status === 401) return 'La clave de API no coincide con la del servidor (variable API_KEY en Railway).';
+  if (err && err.status === 404) return 'El servidor responde pero no reconoce la extensión: puede ser una versión antigua o la URL no es la del panel.';
+  if (err && err.status) return `El servidor respondió con un error ${err.status}.`;
+  return 'No se pudo llegar al servidor. Revisa la URL: debe ser la dirección de Railway, la misma con la que abres el panel.';
+}
+
+async function saveConnection(ok, message) {
+  await chrome.storage.local.set({ lastConnection: { ok, message, at: new Date().toISOString() } });
+}
+
+/** Diagnóstico completo para el botón «Probar conexión» de las opciones. */
+async function checkConnection() {
+  const { backendUrl, apiKey, enabled, dryRun } = await getConfig();
+  let result;
+  if (!backendUrl) result = { ok: false, message: 'Falta la URL del backend.' };
+  else if (!apiKey) result = { ok: false, message: 'Falta la clave de API.' };
+  else {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 15000);
+      const res = await fetch(`${backendUrl}/health`, { signal: ctrl.signal });
+      clearTimeout(timer);
+      const body = await res.json().catch(() => null);
+      if (!res.ok || !body || body.ok !== true) {
+        result = { ok: false, message: 'Esa URL responde, pero no es el servidor de FB Publisher. Usa la dirección del panel.' };
+      }
+    } catch (_) {
+      result = { ok: false, message: describeError(null) };
+    }
+    if (!result) {
+      try {
+        await api('/extension/heartbeat', {
+          method: 'POST',
+          body: JSON.stringify({ version: chrome.runtime.getManifest().version, enabled, busy, dryRun }),
+        });
+        result = {
+          ok: true,
+          message: `Conectada a ${backendUrl}. En el panel aparecerá «Extensión ${dryRun ? 'en modo prueba' : 'activa'}».`,
+        };
+      } catch (err) {
+        result = { ok: false, message: describeError(err) };
+      }
+    }
+  }
+  await saveConnection(result.ok, result.message);
+  return result;
+}
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg?.type !== 'TEST_CONNECTION') return;
+  checkConnection().then(sendResponse, (err) => sendResponse({ ok: false, message: String(err.message || err) }));
+  return true; // respuesta asíncrona
+});
 
 async function api(path, options = {}) {
   const { backendUrl, apiKey } = await getConfig();
@@ -29,7 +99,11 @@ async function api(path, options = {}) {
     ...options,
     headers: { 'content-type': 'application/json', 'x-api-key': apiKey, ...(options.headers || {}) },
   });
-  if (!res.ok) throw new Error(`API ${res.status}`);
+  if (!res.ok) {
+    const err = new Error(`API ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
   return res.json();
 }
 
@@ -43,8 +117,10 @@ async function heartbeat() {
       method: 'POST',
       body: JSON.stringify({ version: chrome.runtime.getManifest().version, enabled, busy, dryRun }),
     });
-  } catch (_) {
-    /* backend caído o anterior a esta función */
+    await saveConnection(true, `Conectada a ${backendUrl}`);
+  } catch (err) {
+    // Se guarda para que la página de opciones muestre qué falla
+    await saveConnection(false, describeError(err));
   }
 }
 

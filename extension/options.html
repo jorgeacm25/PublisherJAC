@@ -50,7 +50,13 @@
       }
       button:hover { background: #4338ca; }
       .hint { margin: 6px 0 0 24px; color: var(--muted); font-size: 12.5px; line-height: 1.45; }
-      #status { margin-top: 12px; min-height: 1em; text-align: center; color: #047857; }
+      button.secondary { margin-top: 10px; background: #fff; color: #111827; border: 1px solid #d1d5db; font-weight: 500; }
+      button.secondary:hover { background: #f8f9fb; }
+      button:disabled { opacity: 0.6; cursor: wait; }
+      #status { margin-top: 14px; min-height: 1em; padding: 0; font-size: 13px; line-height: 1.45; color: #374151; }
+      #status.ok, #status.err { padding: 10px 12px; border-radius: 8px; border: 1px solid; }
+      #status.ok { color: #047857; background: #ecfdf5; border-color: #a7f3d0; }
+      #status.err { color: #b91c1c; background: #fef2f2; border-color: #fecaca; }
     </style>
   </head>
   <body>
@@ -67,7 +73,8 @@
         En modo prueba la extensión abre el grupo, escribe el texto y adjunta las imágenes, pero no publica nada.
         Desactívalo cuando las pruebas salgan bien en el panel (Estado → Ver registro).
       </p>
-      <button id="save">Guardar</button>
+      <button id="save">Guardar y probar conexión</button>
+      <button id="test" class="secondary" type="button">Probar conexión</button>
       <div id="status"></div>
     </div>
     <script src="options.js"></script>
