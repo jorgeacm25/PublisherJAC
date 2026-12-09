@@ -543,6 +543,9 @@ input[type='checkbox'] { width: 16px; height: 16px; margin: 0; accent-color: var
 .badge.pending { background: var(--warn-bg); border-color: var(--warn-bd); color: var(--warn); }
 .badge.failed { background: var(--err-bg); border-color: var(--err-bd); color: var(--err); }
 .badge.running { background: var(--accent); color: #fff; }
+.badge.test { background: #f0fdfa; border-color: #99f6e4; color: #0f766e; }
+.task-desc.test { color: #0f766e; }
+.queue-warn.test { border-color: #99f6e4; background: #f0fdfa; color: #0f766e; }
 .badge.review { background: #fff7ed; border-color: #fed7aa; color: #c2410c; }
 .task-desc.warn { color: #c2410c; }
 .evidence { color: var(--muted); font-style: italic; }

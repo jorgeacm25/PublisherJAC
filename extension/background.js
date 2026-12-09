@@ -12,12 +12,14 @@ chrome.alarms.onAlarm.addListener((a) => {
 });
 
 async function getConfig() {
-  const { backendUrl, apiKey, enabled = true } = await chrome.storage.local.get([
+  const { backendUrl, apiKey, enabled = true, dryRun } = await chrome.storage.local.get([
     'backendUrl',
     'apiKey',
     'enabled',
+    'dryRun',
   ]);
-  return { backendUrl: (backendUrl || '').replace(/\/$/, ''), apiKey, enabled };
+  // Modo prueba activado por defecto: hay que desactivarlo a propósito en las opciones
+  return { backendUrl: (backendUrl || '').replace(/\/$/, ''), apiKey, enabled, dryRun: dryRun !== false };
 }
 
 async function api(path, options = {}) {
@@ -33,12 +35,12 @@ async function api(path, options = {}) {
 // Avisa al backend de que la extensión está viva (también si está pausada o publicando),
 // para que el panel muestre su estado. Si falla, no pasa nada: se reintenta en 30 s.
 async function heartbeat() {
-  const { backendUrl, apiKey, enabled } = await getConfig();
+  const { backendUrl, apiKey, enabled, dryRun } = await getConfig();
   if (!backendUrl || !apiKey) return;
   try {
     await api('/extension/heartbeat', {
       method: 'POST',
-      body: JSON.stringify({ version: chrome.runtime.getManifest().version, enabled, busy }),
+      body: JSON.stringify({ version: chrome.runtime.getManifest().version, enabled, busy, dryRun }),
     });
   } catch (_) {
     /* backend caído o anterior a esta función */
@@ -153,6 +155,7 @@ async function loadFbConfig(taskId) {
 }
 
 async function runTask(task) {
+  const { dryRun } = await getConfig();
   const config = await loadFbConfig(task.id);
 
   let images = [];
@@ -178,7 +181,7 @@ async function runTask(task) {
 
     let result;
     try {
-      result = await sendToTab(tab.id, { type: 'PUBLISH', text: task.text, images, config });
+      result = await sendToTab(tab.id, { type: 'PUBLISH', text: task.text, images, config, dryRun });
     } catch (err) {
       await logEvent(task.id, 'page', 'error', err.message);
       throw err;

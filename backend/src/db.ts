@@ -68,6 +68,7 @@ create table if not exists extension_status (
   enabled boolean not null default true,
   busy boolean not null default false
 );
+alter table extension_status add column if not exists dry_run boolean not null default false;
 
 -- Imágenes subidas desde el panel. Se guardan en Postgres para no depender de un disco persistente.
 create table if not exists images (

@@ -196,7 +196,18 @@ async function verify(cfg, dialog, beforeText) {
   return found || { outcome: 'unverified', evidence: '' };
 }
 
-async function publish(text, images, cfg, log) {
+/** Modo prueba: deja la ventana sin texto para no dejar un borrador a medias. */
+function clearComposer(textbox) {
+  try {
+    textbox.focus();
+    document.execCommand('selectAll', false);
+    document.execCommand('delete', false);
+  } catch (_) {
+    /* no importa: la pestaña se cierra igualmente */
+  }
+}
+
+async function publish(text, images, cfg, log, dryRun) {
   await human(1500, 3500); // dejar que cargue el feed del grupo
 
   const opener = await waitFor(() => findOpenComposerButton(cfg), 20000);
@@ -240,6 +251,13 @@ async function publish(text, images, cfg, log) {
   // Con imágenes, el botón tarda más en activarse (espera a que terminen de subir)
   const postBtn = await waitFor(() => findPostButton(cfg, dialog), images.length ? 90000 : 10000);
   if (!postBtn) throw new StepError('click_post', 'No se encontró el botón Publicar (o está deshabilitado)');
+
+  if (dryRun) {
+    log('click_post', 'info', `Modo prueba: botón «${labelOf(postBtn)}» listo y activo, no se pulsó`);
+    clearComposer(textbox);
+    return { outcome: 'dry_run', evidence: '' };
+  }
+
   const beforeText = norm(document.body.innerText);
   postBtn.click();
   log('click_post', 'ok', `Pulsado «${labelOf(postBtn)}»`);
@@ -265,7 +283,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   const events = [];
   const log = (step, status, detail) => events.push({ step, status, detail, at: new Date().toISOString() });
 
-  publish(msg.text, msg.images || [], cfg, log)
+  publish(msg.text, msg.images || [], cfg, log, msg.dryRun === true)
     .then((r) => sendResponse({ ok: true, outcome: r.outcome, evidence: r.evidence, events }))
     .catch((err) => {
       const step = err.step || 'page';

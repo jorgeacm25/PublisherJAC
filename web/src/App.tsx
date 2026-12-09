@@ -126,6 +126,12 @@ function connectionState(
     };
   if (!ext.enabled)
     return { label: 'En línea · Extensión pausada', tone: 'warn', title: detail + '. Actívala en sus opciones.' };
+  if (ext.dryRun)
+    return {
+      label: `En línea · Extensión en modo prueba${ext.busy ? ' (probando)' : ''}`,
+      tone: 'warn',
+      title: detail + '. Ensaya cada tarea sin pulsar «Publicar». Desactívalo en las opciones de la extensión para publicar de verdad.',
+    };
   if (ext.busy) return { label: 'En línea · Extensión publicando', tone: 'ok', title: detail };
   return { label: 'En línea · Extensión activa', tone: 'ok', title: detail };
 }
@@ -166,6 +172,7 @@ function describe(t: Task) {
     case 'failed':
       return t.error ?? `Falló tras ${t.attempts} intento(s)`;
     case 'cancelled':
+      if (t.outcome === 'dry_run') return `Prueba superada a las ${hhmm(t.done_at)}: todo listo, no se publicó`;
       return 'Cancelada desde el panel';
   }
 }
@@ -984,6 +991,12 @@ function TaskRow({ t, actions }: { t: Task; actions: TaskActions }) {
 }
 
 function StatusBadge({ status, outcome }: { status: Task['status']; outcome?: Task['outcome'] }) {
+  if (status === 'cancelled' && outcome === 'dry_run')
+    return (
+      <span className="badge test" title="Modo prueba: todo funcionó y no se publicó">
+        Prueba OK
+      </span>
+    );
   if (status === 'done' && outcome === 'pending_approval')
     return (
       <span className="badge review" title="Facebook la dejó pendiente de aprobación del administrador">
@@ -1046,7 +1059,7 @@ function Queue(props: {
     .filter((t) => t.status === 'pending' || t.status === 'running')
     .sort((a, b) => a.scheduled_at.localeCompare(b.scheduled_at));
   const recent = props.tasks
-    .filter((t) => t.status === 'done' || t.status === 'failed')
+    .filter((t) => t.status === 'done' || t.status === 'failed' || t.outcome === 'dry_run')
     .sort((a, b) => (b.done_at ?? b.scheduled_at).localeCompare(a.done_at ?? a.scheduled_at))
     .slice(0, 3)
     .reverse();
@@ -1083,6 +1096,14 @@ function Queue(props: {
           </button>
         </div>
       </div>
+
+      {!extDown && ext?.seen && ext.dryRun && active.length > 0 && (
+        <div className="queue-warn test" role="status">
+          {active.length === 1
+            ? 'La extensión está en modo prueba: la tarea en cola se ensayará sin publicarse.'
+            : `La extensión está en modo prueba: las ${active.length} tareas en cola se ensayarán sin publicarse.`}
+        </div>
+      )}
 
       {extDown && ext && (
         <div className="queue-warn" role="alert">
@@ -1390,6 +1411,12 @@ function Status(props: {
                   {t.status === 'done' ? `Publicada: ${fmt(t.done_at)}` : `Programada: ${fmt(t.scheduled_at)}`}
                   {t.attempts > 1 && ` · ${t.attempts} intentos`}
                 </div>
+                {t.outcome === 'dry_run' && (
+                  <div className="task-desc test">
+                    Modo prueba: se abrió el grupo y se preparó todo sin pulsar «Publicar». Para publicarla de verdad,
+                    desactiva el modo prueba en la extensión y pulsa «Reintentar».
+                  </div>
+                )}
                 {t.status === 'done' && (
                   <div className={`task-desc ${t.outcome === 'pending_approval' ? 'warn' : ''}`}>
                     {t.outcome === 'pending_approval'
