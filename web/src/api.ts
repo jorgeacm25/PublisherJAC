@@ -2,7 +2,9 @@ export type Group = { id: string; name: string; url: string; active: boolean };
 
 export type Task = {
   id: string;
-  status: 'pending' | 'running' | 'done' | 'failed';
+  post_id: string;
+  group_id: string;
+  status: 'pending' | 'running' | 'done' | 'failed' | 'cancelled';
   scheduled_at: string;
   done_at: string | null;
   attempts: number;
@@ -12,6 +14,18 @@ export type Task = {
 };
 
 export type UploadedImage = { id: string; url: string };
+
+export type ExtensionStatus =
+  | { seen: false }
+  | {
+      seen: true;
+      lastSeen: string;
+      secondsAgo: number;
+      online: boolean;
+      version: string | null;
+      enabled: boolean;
+      busy: boolean;
+    };
 
 export type Pace = 'fast' | 'normal' | 'safe';
 export type PaceInfo = { label: string; minSec: number; maxSec: number };
@@ -77,6 +91,15 @@ export function createApi(config: Config) {
       request<Group>('/groups', { method: 'POST', body: JSON.stringify({ name, url }) }),
     setGroupActive: (id: string, active: boolean) =>
       request<Group>(`/groups/${id}`, { method: 'PATCH', body: JSON.stringify({ active }) }),
+    updateGroup: (id: string, changes: { name?: string; url?: string }) =>
+      request<Group>(`/groups/${id}`, { method: 'PATCH', body: JSON.stringify(changes) }),
+    deleteGroup: (id: string) => request<{ ok: true }>(`/groups/${id}`, { method: 'DELETE' }),
+    cancelTask: (id: string) => request<{ ok: true }>(`/tasks/${id}/cancel`, { method: 'POST' }),
+    retryTask: (id: string) =>
+      request<{ ok: true; scheduledAt: string; groupActive: boolean }>(`/tasks/${id}/retry`, { method: 'POST' }),
+    cancelPost: (id: string) =>
+      request<{ ok: true; cancelled: number }>(`/posts/${id}/cancel`, { method: 'POST' }),
+    extensionStatus: () => request<ExtensionStatus>('/extension/status'),
     tasks: () => request<Task[]>('/tasks'),
     createPost: (
       content: string,

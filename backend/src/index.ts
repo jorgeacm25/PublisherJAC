@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import cors from 'cors';
 import { z } from 'zod';
+import type { PoolClient } from 'pg';
 import { migrate, pool } from './db.js';
 import { assertTimeZone, buildSchedule, type ScheduleOptions } from './schedule.js';
 
@@ -44,13 +45,7 @@ const PACE_IDS = Object.keys(PACES) as [Pace, ...Pace[]];
 if (!PACE_IDS.includes(DEFAULT_PACE as Pace)) throw new Error(`DEFAULT_PACE debe ser uno de: ${PACE_IDS.join(', ')}`);
 const defaultPace = DEFAULT_PACE as Pace;
 
-const scheduleOptionsFor = (pace: Pace): ScheduleOptions => ({
-  timeZone: TIMEZONE,
-  maxPerDay,
-  minGapMs: PACES[pace].minSec * 1000,
-  maxGapMs: PACES[pace].maxSec * 1000,
-  dayStartHour: Number(DAY_START_HOUR),
-});
+
 
 const app = express();
 app.use(cors());
@@ -137,15 +132,26 @@ api.get(
   }),
 );
 
+const isUuid = (v: string) => z.string().uuid().safeParse(v).success;
+
+const groupUrl = z
+  .string()
+  .trim()
+  .url()
+  .refine((u) => u.includes('facebook.com/groups/'), {
+    message: 'La URL debe ser de un grupo de Facebook',
+  });
+
 const groupSchema = z.object({
-  name: z.string().min(1),
-  url: z
-    .string()
-    .url()
-    .refine((u) => u.includes('facebook.com/groups/'), {
-      message: 'La URL debe ser de un grupo de Facebook',
-    }),
+  name: z.string().trim().min(1),
+  url: groupUrl,
 });
+
+const groupPatchSchema = z
+  .object({ name: z.string().trim().min(1).optional(), url: groupUrl.optional(), active: z.boolean().optional() })
+  .refine((g) => g.name !== undefined || g.url !== undefined || g.active !== undefined, {
+    message: 'Indica name, url o active',
+  });
 
 api.post(
   '/groups',
@@ -170,14 +176,40 @@ api.post(
 api.patch(
   '/groups/:id',
   wrap(async (req, res) => {
-    const parsed = z.object({ active: z.boolean() }).safeParse(req.body);
+    if (!isUuid(req.params.id)) return res.status(404).json({ error: 'Grupo no encontrado' });
+    const parsed = groupPatchSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
-    const { rows } = await pool.query('update groups set active = $1 where id = $2 returning *', [
-      parsed.data.active,
-      req.params.id,
-    ]);
-    if (!rows[0]) return res.status(404).json({ error: 'Grupo no encontrado' });
-    res.json(rows[0]);
+    const { name, url, active } = parsed.data;
+    try {
+      const { rows } = await pool.query(
+        `update groups set name = coalesce($1, name), url = coalesce($2, url), active = coalesce($3, active)
+         where id = $4 returning *`,
+        [name ?? null, url ?? null, active ?? null, req.params.id],
+      );
+      if (!rows[0]) return res.status(404).json({ error: 'Grupo no encontrado' });
+      res.json(rows[0]);
+    } catch (e) {
+      if ((e as { code?: string }).code === '23505') {
+        return res.status(409).json({ error: 'Ya hay otro grupo con esa URL' });
+      }
+      throw e;
+    }
+  }),
+);
+
+// Borrar un grupo borra también sus tareas (historial incluido). No se permite mientras se publica en él.
+api.delete(
+  '/groups/:id',
+  wrap(async (req, res) => {
+    if (!isUuid(req.params.id)) return res.status(404).json({ error: 'Grupo no encontrado' });
+    const { rows: busy } = await pool.query(
+      "select 1 from tasks where group_id = $1 and status = 'running' limit 1",
+      [req.params.id],
+    );
+    if (busy.length) return res.status(409).json({ error: 'Se está publicando en este grupo; espera a que termine' });
+    const { rowCount } = await pool.query('delete from groups where id = $1', [req.params.id]);
+    if (!rowCount) return res.status(404).json({ error: 'Grupo no encontrado' });
+    res.json({ ok: true });
   }),
 );
 
@@ -197,6 +229,44 @@ const randomBetween = (min: number, max: number) => min + Math.random() * (max -
 // Mismo candado que /tasks/next: programar y repartir tareas nunca ocurre a la vez
 const SCHEDULER_LOCK = 727001;
 
+type Gaps = { minSec: number; maxSec: number };
+
+/**
+ * Calcula las próximas horas libres para `count` tareas con el ritmo dado: después de las ya
+ * programadas y de la última publicación, y sin pasar del cupo diario. Llamar dentro de una
+ * transacción que tenga el candado SCHEDULER_LOCK.
+ */
+async function nextSlots(client: PoolClient, count: number, gaps: Gaps): Promise<Date[]> {
+  const { rows: anchorRows } = await client.query(
+    `select greatest(
+       (select max(scheduled_at) from tasks where status in ('pending', 'running')),
+       (select max(started_at) from tasks)
+     ) as anchor`,
+  );
+  // Tareas que ya ocupan cupo en cada día local
+  const { rows: dayRows } = await client.query(
+    `select to_char(coalesce(done_at, scheduled_at) at time zone $1, 'YYYY-MM-DD') as day,
+            count(*)::int as n
+     from tasks
+     where status in ('pending', 'running', 'done')
+       and coalesce(done_at, scheduled_at) >= now() - interval '2 days'
+     group by 1`,
+    [TIMEZONE],
+  );
+  const opts: ScheduleOptions = {
+    timeZone: TIMEZONE,
+    maxPerDay,
+    minGapMs: gaps.minSec * 1000,
+    maxGapMs: gaps.maxSec * 1000,
+    dayStartHour: Number(DAY_START_HOUR),
+  };
+  return buildSchedule(count, opts, {
+    now: new Date(),
+    anchor: anchorRows[0].anchor ? new Date(anchorRows[0].anchor) : null,
+    usedByDay: Object.fromEntries(dayRows.map((r: { day: string; n: number }) => [r.day, r.n])),
+  });
+}
+
 api.post(
   '/posts',
   wrap(async (req, res) => {
@@ -213,27 +283,7 @@ api.post(
       await client.query('select pg_advisory_xact_lock($1)', [SCHEDULER_LOCK]);
 
       // Las nuevas tareas van después de las ya programadas y de la última publicación
-      const { rows: anchorRows } = await client.query(
-        `select greatest(
-           (select max(scheduled_at) from tasks where status in ('pending', 'running')),
-           (select max(started_at) from tasks)
-         ) as anchor`,
-      );
-      // Tareas que ya ocupan cupo en cada día local
-      const { rows: dayRows } = await client.query(
-        `select to_char(coalesce(done_at, scheduled_at) at time zone $1, 'YYYY-MM-DD') as day,
-                count(*)::int as n
-         from tasks
-         where status in ('pending', 'running', 'done')
-           and coalesce(done_at, scheduled_at) >= now() - interval '2 days'
-         group by 1`,
-        [TIMEZONE],
-      );
-      const schedule = buildSchedule(shuffled.length, scheduleOptionsFor(pace), {
-        now: new Date(),
-        anchor: anchorRows[0].anchor ? new Date(anchorRows[0].anchor) : null,
-        usedByDay: Object.fromEntries(dayRows.map((r: { day: string; n: number }) => [r.day, r.n])),
-      });
+      const schedule = await nextSlots(client, shuffled.length, PACES[pace]);
 
       const { rows: postRows } = await client.query(
         `insert into posts (content, image_urls, min_gap_sec, max_gap_sec)
@@ -269,7 +319,7 @@ api.get(
   '/tasks',
   wrap(async (_req, res) => {
     const { rows } = await pool.query(`
-      select t.id, t.status, t.scheduled_at, t.done_at, t.attempts, t.error,
+      select t.id, t.post_id, t.group_id, t.status, t.scheduled_at, t.done_at, t.attempts, t.error,
              json_build_object('name', g.name, 'url', g.url) as groups,
              json_build_object('content', p.content) as posts
       from tasks t
@@ -279,6 +329,122 @@ api.get(
       limit 200
     `);
     res.json(rows);
+  }),
+);
+
+// --- Panel: cancelar y reintentar ---
+// Cancela una tarea pendiente (las que se están publicando no se pueden parar)
+api.post(
+  '/tasks/:id/cancel',
+  wrap(async (req, res) => {
+    if (!isUuid(req.params.id)) return res.status(404).json({ error: 'Tarea no encontrada' });
+    const { rows } = await pool.query(
+      `update tasks set status = 'cancelled', error = null
+       where id = $1 and status = 'pending' returning id`,
+      [req.params.id],
+    );
+    if (!rows[0]) return res.status(409).json({ error: 'Solo se pueden cancelar tareas pendientes' });
+    res.json({ ok: true });
+  }),
+);
+
+// Cancela todas las tareas pendientes de una publicación
+api.post(
+  '/posts/:id/cancel',
+  wrap(async (req, res) => {
+    if (!isUuid(req.params.id)) return res.status(404).json({ error: 'Publicación no encontrada' });
+    const { rowCount } = await pool.query(
+      "update tasks set status = 'cancelled', error = null where post_id = $1 and status = 'pending'",
+      [req.params.id],
+    );
+    res.json({ ok: true, cancelled: rowCount ?? 0 });
+  }),
+);
+
+// Vuelve a programar una tarea fallida o cancelada en el próximo hueco libre, con el ritmo de su publicación
+api.post(
+  '/tasks/:id/retry',
+  wrap(async (req, res) => {
+    if (!isUuid(req.params.id)) return res.status(404).json({ error: 'Tarea no encontrada' });
+    const client = await pool.connect();
+    try {
+      await client.query('begin');
+      await client.query('select pg_advisory_xact_lock($1)', [SCHEDULER_LOCK]);
+      const { rows } = await client.query(
+        `select t.status, g.active, p.min_gap_sec, p.max_gap_sec
+         from tasks t join groups g on g.id = t.group_id join posts p on p.id = t.post_id
+         where t.id = $1`,
+        [req.params.id],
+      );
+      const t = rows[0];
+      if (!t) {
+        await client.query('rollback');
+        return res.status(404).json({ error: 'Tarea no encontrada' });
+      }
+      if (t.status !== 'failed' && t.status !== 'cancelled') {
+        await client.query('rollback');
+        return res.status(409).json({ error: 'Solo se pueden reintentar tareas fallidas o canceladas' });
+      }
+      const gaps = t.min_gap_sec ? { minSec: t.min_gap_sec, maxSec: t.max_gap_sec } : PACES.safe;
+      const [at] = await nextSlots(client, 1, gaps);
+      await client.query(
+        `update tasks set status = 'pending', attempts = 0, error = null, done_at = null, scheduled_at = $2
+         where id = $1`,
+        [req.params.id, at],
+      );
+      await client.query('commit');
+      res.json({ ok: true, scheduledAt: at, groupActive: t.active });
+    } catch (e) {
+      await client.query('rollback').catch(() => {});
+      throw e;
+    } finally {
+      client.release();
+    }
+  }),
+);
+
+// --- Extensión: latido para que el panel sepa si está funcionando ---
+const heartbeatSchema = z.object({
+  version: z.string().max(20).optional(),
+  enabled: z.boolean(),
+  busy: z.boolean().default(false),
+});
+
+api.post(
+  '/extension/heartbeat',
+  wrap(async (req, res) => {
+    const parsed = heartbeatSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+    const { version, enabled, busy } = parsed.data;
+    await pool.query(
+      `insert into extension_status (id, last_seen, version, enabled, busy) values (1, now(), $1, $2, $3)
+       on conflict (id) do update set last_seen = now(), version = $1, enabled = $2, busy = $3`,
+      [version ?? null, enabled, busy],
+    );
+    res.json({ ok: true });
+  }),
+);
+
+api.get(
+  '/extension/status',
+  wrap(async (_req, res) => {
+    const { rows } = await pool.query(
+      `select last_seen, version, enabled, busy,
+              extract(epoch from now() - last_seen)::int as seconds_ago
+       from extension_status where id = 1`,
+    );
+    const r = rows[0];
+    if (!r) return res.json({ seen: false });
+    res.json({
+      seen: true,
+      lastSeen: r.last_seen,
+      secondsAgo: r.seconds_ago,
+      // La extensión late cada 30 s; con 90 s de margen se considera activa
+      online: r.seconds_ago <= 90,
+      version: r.version,
+      enabled: r.enabled,
+      busy: r.busy,
+    });
   }),
 );
 

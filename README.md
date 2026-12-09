@@ -29,7 +29,7 @@ Crea una publicación una vez y se publica en varios grupos de Facebook en horar
   (o pegándolas si ese botón no aparece). Si Facebook no muestra las vistas previas, **no publica** y la
   tarea falla, para no salir solo con el texto. Si eso pasa, revisa los textos de `PHOTO_BUTTON_LABELS`
   en `extension/content.js`.
-- Tras actualizar la extensión, recárgala en `chrome://extensions` (versión 0.3.1 o posterior).
+- Tras actualizar la extensión, recárgala en `chrome://extensions` (versión 0.4.0 o posterior).
 
 ## Despliegue en Railway
 
@@ -52,6 +52,18 @@ manda sobre el valor por defecto: súbelo allí para publicar en más de 10 grup
 
 - Backend: copia `backend/.env.example` a `backend/.env` y ejecuta `npm install && npm run dev` en `backend/`.
 - Panel: `npm install && npm run dev` en `web/`.
+
+## Gestión desde el panel
+
+- **Cola y Estado:** cada tarea pendiente tiene «Cancelar»; en Estado también «Cancelar publicación» para
+  todas las pendientes de la misma publicación. Las fallidas y canceladas tienen «Reintentar», que las vuelve a
+  programar en el próximo hueco libre con el ritmo de su publicación. Si la extensión no confirmó una
+  publicación, el panel avisa de revisar Facebook antes de reintentar, porque puede que sí saliera.
+- **Grupos:** se pueden editar (nombre y URL), activar/desactivar y borrar. Borrar un grupo borra también su
+  historial; no se puede mientras se está publicando en él.
+- **Estado de la extensión:** la extensión avisa al servidor cada 30 s. La barra superior muestra
+  «Extensión activa», «publicando», «pausada» o «sin señal hace …», y la cola avisa si hay tareas
+  esperando y la extensión no responde (por ejemplo, con el ordenador apagado).
 
 ## Ritmo de publicación
 

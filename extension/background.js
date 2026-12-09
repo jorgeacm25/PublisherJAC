@@ -5,7 +5,11 @@ let busy = false;
 
 chrome.runtime.onInstalled.addListener(() => chrome.alarms.create(ALARM, { periodInMinutes: 0.5 }));
 chrome.runtime.onStartup.addListener(() => chrome.alarms.create(ALARM, { periodInMinutes: 0.5 }));
-chrome.alarms.onAlarm.addListener((a) => a.name === ALARM && poll());
+chrome.alarms.onAlarm.addListener((a) => {
+  if (a.name !== ALARM) return;
+  heartbeat();
+  poll();
+});
 
 async function getConfig() {
   const { backendUrl, apiKey, enabled = true } = await chrome.storage.local.get([
@@ -24,6 +28,21 @@ async function api(path, options = {}) {
   });
   if (!res.ok) throw new Error(`API ${res.status}`);
   return res.json();
+}
+
+// Avisa al backend de que la extensión está viva (también si está pausada o publicando),
+// para que el panel muestre su estado. Si falla, no pasa nada: se reintenta en 30 s.
+async function heartbeat() {
+  const { backendUrl, apiKey, enabled } = await getConfig();
+  if (!backendUrl || !apiKey) return;
+  try {
+    await api('/extension/heartbeat', {
+      method: 'POST',
+      body: JSON.stringify({ version: chrome.runtime.getManifest().version, enabled, busy }),
+    });
+  } catch (_) {
+    /* backend caído o anterior a esta función */
+  }
 }
 
 async function poll() {
