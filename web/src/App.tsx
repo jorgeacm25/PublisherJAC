@@ -6,6 +6,7 @@ import {
   type Config,
   type Group,
   type AppConfig,
+  type ExtensionStatus,
   type Pace,
   type PaceInfo,
   type Task,
@@ -64,7 +65,50 @@ const STATUS_LABEL: Record<Task['status'], string> = {
   running: 'Publicando',
   done: 'Publicada',
   failed: 'Falló',
+  cancelled: 'Cancelada',
 };
+
+/** "hace 40 s", "hace 5 min", "hace 2 h", "hace 3 días" */
+function ago(seconds: number) {
+  if (seconds < 60) return `hace ${Math.max(0, seconds)} s`;
+  if (seconds < 3600) return `hace ${Math.round(seconds / 60)} min`;
+  if (seconds < 86400) return `hace ${Math.round(seconds / 3600)} h`;
+  const d = Math.round(seconds / 86400);
+  return `hace ${d} día${d === 1 ? '' : 's'}`;
+}
+
+// Error con el que el backend marca las tareas que la extensión empezó y no confirmó
+const isUnconfirmed = (t: Task) => t.status === 'failed' && !!t.error?.includes('no confirmó');
+
+/** Estado combinado servidor + extensión para la barra superior. */
+function connectionState(
+  configured: boolean,
+  error: string,
+  online: boolean,
+  ext: ExtensionStatus | null,
+): { label: string; tone: 'ok' | 'warn' | 'err' | 'idle'; title: string } {
+  if (!configured) return { label: 'Sin configurar', tone: 'idle', title: 'Pon la URL y la clave en Conexión' };
+  if (error) return { label: 'Servidor: error', tone: 'err', title: error };
+  if (!online) return { label: 'Conectando…', tone: 'idle', title: '' };
+  if (!ext) return { label: 'Servidor: en línea', tone: 'ok', title: '' };
+  if (!ext.seen)
+    return {
+      label: 'En línea · Extensión sin conectar',
+      tone: 'err',
+      title: 'La extensión de Chrome nunca se ha conectado. Revisa su URL y su clave en sus opciones.',
+    };
+  const detail = `Extensión ${ext.version ? 'v' + ext.version + ' · ' : ''}última señal ${ago(ext.secondsAgo)}`;
+  if (!ext.online)
+    return {
+      label: `En línea · Extensión sin señal ${ago(ext.secondsAgo)}`,
+      tone: 'err',
+      title: detail + '. ¿Está el ordenador encendido con Chrome abierto?',
+    };
+  if (!ext.enabled)
+    return { label: 'En línea · Extensión pausada', tone: 'warn', title: detail + '. Actívala en sus opciones.' };
+  if (ext.busy) return { label: 'En línea · Extensión publicando', tone: 'ok', title: detail };
+  return { label: 'En línea · Extensión activa', tone: 'ok', title: detail };
+}
 
 const fmt = (iso: string | null) =>
   iso ? new Date(iso).toLocaleString('es', { dateStyle: 'short', timeStyle: 'short' }) : '—';
@@ -99,6 +143,8 @@ function describe(t: Task) {
       return `Programada ${relative(t.scheduled_at)}`;
     case 'failed':
       return t.error ?? `Falló tras ${t.attempts} intento(s)`;
+    case 'cancelled':
+      return 'Cancelada desde el panel';
   }
 }
 
@@ -152,6 +198,17 @@ const Icon = {
       <path d="M18 6 6 18M6 6l12 12" />
     </svg>
   ),
+  edit: (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M12 20h9" />
+      <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+    </svg>
+  ),
+  trash: (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6" />
+    </svg>
+  ),
   refresh: (
     <svg viewBox="0 0 24 24" aria-hidden="true">
       <path d="M21 12a9 9 0 1 1-3-6.7L21 8" />
@@ -171,6 +228,8 @@ export default function App() {
   const [error, setError] = useState('');
   const [lastRefresh, setLastRefresh] = useState<number | null>(null);
   const [appConfig, setAppConfig] = useState<AppConfig>(FALLBACK_CONFIG);
+  const [ext, setExt] = useState<ExtensionStatus | null>(null);
+  const [notice, setNotice] = useState('');
 
   const refreshGroups = useCallback(async () => {
     try {
@@ -189,7 +248,59 @@ export default function App() {
     } catch (e) {
       setError((e as Error).message);
     }
+    // Un backend anterior no tiene este endpoint: entonces no se muestra el estado de la extensión
+    api
+      .extensionStatus()
+      .then((s) => setExt(s && typeof s.seen === 'boolean' ? s : null))
+      .catch(() => setExt(null));
   }, [api]);
+
+  /** Ejecuta una acción de la cola, muestra el resultado y refresca. */
+  const runAction = useCallback(
+    async (fn: () => Promise<string | void>) => {
+      setNotice('');
+      try {
+        const done = await fn();
+        if (done) setNotice(done);
+        await refreshTasks();
+      } catch (e) {
+        setError((e as Error).message);
+      }
+    },
+    [refreshTasks],
+  );
+
+  const taskActions: TaskActions = {
+    cancel: (t) =>
+      runAction(async () => {
+        await api.cancelTask(t.id);
+        return `Cancelada la tarea de «${t.groups?.name ?? 'grupo'}»`;
+      }),
+    retry: (t) => {
+      if (
+        isUnconfirmed(t) &&
+        !window.confirm(
+          'La extensión no confirmó esta publicación: puede que sí saliera. Revisa el grupo en Facebook antes de reintentar.\n\n¿Reintentar igualmente?',
+        )
+      )
+        return;
+      return runAction(async () => {
+        const r = await api.retryTask(t.id);
+        return (
+          `Reprogramada para las ${hhmm(r.scheduledAt)}` +
+          (r.groupActive ? '' : '. Ojo: el grupo está desactivado y no saldrá hasta que lo actives')
+        );
+      });
+    },
+    cancelPost: (t) => {
+      const n = tasks.filter((x) => x.post_id === t.post_id && x.status === 'pending').length;
+      if (!window.confirm(`¿Cancelar las ${n} tareas pendientes de esta publicación?`)) return;
+      return runAction(async () => {
+        const r = await api.cancelPost(t.post_id);
+        return `Canceladas ${r.cancelled} tareas de la publicación`;
+      });
+    },
+  };
 
   useEffect(() => {
     if (!configured) return;
@@ -204,7 +315,7 @@ export default function App() {
   }, [configured, refreshGroups, refreshTasks]);
 
   const online = configured && !error && lastRefresh !== null;
-  const serverLabel = !configured ? 'Sin configurar' : error ? 'Servidor: error' : online ? 'Servidor: en línea' : 'Conectando…';
+  const conn = connectionState(configured, error, online, ext);
   const maskedKey = config.apiKey ? `••••••${config.apiKey.slice(-2)}` : 'sin clave';
 
   const tabs: [Tab, string, ReactNode][] = [
@@ -245,7 +356,9 @@ export default function App() {
           <span className="pill mono" title="Clave de API guardada en este navegador">
             Clave: {maskedKey}
           </span>
-          <span className={`pill status ${online ? 'ok' : error ? 'err' : 'idle'}`}>{serverLabel}</span>
+          <span className={`pill status ${conn.tone}`} title={conn.title}>
+            {conn.label}
+          </span>
           <span className="operator">{OPERATOR_NAME}</span>
         </div>
       </header>
@@ -254,6 +367,14 @@ export default function App() {
         {error && (
           <div className="alert" role="alert">
             {error}
+          </div>
+        )}
+        {notice && (
+          <div className="notice" role="status">
+            {notice}
+            <button className="btn-link" onClick={() => setNotice('')}>
+              Cerrar
+            </button>
           </div>
         )}
 
@@ -270,7 +391,15 @@ export default function App() {
                 setTab('estado');
               }}
             />
-            <Queue tasks={tasks} maxPerDay={appConfig.maxPerDay} lastRefresh={lastRefresh} onRefresh={refreshTasks} onSeeAll={() => setTab('estado')} />
+            <Queue
+              tasks={tasks}
+              ext={ext}
+              actions={taskActions}
+              maxPerDay={appConfig.maxPerDay}
+              lastRefresh={lastRefresh}
+              onRefresh={refreshTasks}
+              onSeeAll={() => setTab('estado')}
+            />
           </div>
         )}
 
@@ -281,14 +410,23 @@ export default function App() {
               await api.addGroup(name, url);
               await refreshGroups();
             }}
+            tasks={tasks}
             onToggle={async (id, active) => {
               await api.setGroupActive(id, active);
               await refreshGroups();
             }}
+            onUpdate={async (id, changes) => {
+              await api.updateGroup(id, changes);
+              await refreshGroups();
+            }}
+            onDelete={async (id) => {
+              await api.deleteGroup(id);
+              await Promise.all([refreshGroups(), refreshTasks()]);
+            }}
           />
         )}
 
-        {tab === 'estado' && <Status tasks={tasks} onRefresh={refreshTasks} />}
+        {tab === 'estado' && <Status tasks={tasks} actions={taskActions} onRefresh={refreshTasks} />}
 
         {tab === 'conexion' && (
           <Connection
@@ -754,7 +892,49 @@ function useNow(intervalMs = 1000) {
   return now;
 }
 
-function TaskRow({ t }: { t: Task }) {
+type TaskActions = {
+  cancel: (t: Task) => void | Promise<void>;
+  retry: (t: Task) => void | Promise<void>;
+  cancelPost: (t: Task) => void | Promise<void>;
+};
+
+/** Botones de cada tarea: cancelar las pendientes y reintentar las fallidas o canceladas. */
+function TaskActionsBar({ t, actions, all }: { t: Task; actions: TaskActions; all?: Task[] }) {
+  const [busy, setBusy] = useState(false);
+  const run = async (fn: (t: Task) => void | Promise<void>) => {
+    setBusy(true);
+    try {
+      await fn(t);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const siblings = all ? all.filter((x) => x.post_id === t.post_id && x.status === 'pending').length : 0;
+  if (t.status === 'pending')
+    return (
+      <div className="task-actions">
+        <button className="btn-mini" disabled={busy} onClick={() => run(actions.cancel)}>
+          Cancelar
+        </button>
+        {siblings > 1 && (
+          <button className="btn-mini" disabled={busy} onClick={() => run(actions.cancelPost)}>
+            Cancelar publicación ({siblings})
+          </button>
+        )}
+      </div>
+    );
+  if (t.status === 'failed' || t.status === 'cancelled')
+    return (
+      <div className="task-actions">
+        <button className="btn-mini accent" disabled={busy} onClick={() => run(actions.retry)}>
+          Reintentar
+        </button>
+      </div>
+    );
+  return null;
+}
+
+function TaskRow({ t, actions }: { t: Task; actions: TaskActions }) {
   const time = t.status === 'done' ? t.done_at : t.scheduled_at;
   return (
     <li className={`task ${t.status}`}>
@@ -767,6 +947,7 @@ function TaskRow({ t }: { t: Task }) {
           <span className="truncate">{t.groups?.name ?? 'Grupo eliminado'}</span>
         </div>
         <div className={`task-desc ${t.status === 'failed' ? 'err' : ''}`}>{describe(t)}</div>
+        <TaskActionsBar t={t} actions={actions} />
       </div>
       <StatusBadge status={t.status} />
     </li>
@@ -784,6 +965,8 @@ function StatusBadge({ status }: { status: Task['status'] }) {
 
 function Queue(props: {
   tasks: Task[];
+  ext: ExtensionStatus | null;
+  actions: TaskActions;
   maxPerDay: number;
   lastRefresh: number | null;
   onRefresh: () => void;
@@ -802,13 +985,15 @@ function Queue(props: {
   const list = [...recent, ...active].slice(0, 8);
 
   const today = props.tasks.filter((t) => isToday(t.status === 'done' ? t.done_at : t.scheduled_at));
-  const c = { done: 0, running: 0, pending: 0, failed: 0 };
+  const c = { done: 0, running: 0, pending: 0, failed: 0, cancelled: 0 };
   for (const t of today) c[t.status]++;
+  const ext = props.ext;
+  const extDown = !!ext && active.length > 0 && (!ext.seen || !ext.online || !ext.enabled);
   const used = c.done + c.running;
   const pct = Math.min(100, (used / MAX_PER_DAY) * 100);
 
   const nextIn = props.lastRefresh ? Math.max(0, Math.ceil((props.lastRefresh + REFRESH_MS - now) / 1000)) : null;
-  const ago = props.lastRefresh ? Math.round((now - props.lastRefresh) / 1000) : null;
+  const refreshedAgo = props.lastRefresh ? Math.round((now - props.lastRefresh) / 1000) : null;
 
   return (
     <aside className="card queue">
@@ -818,7 +1003,7 @@ function Queue(props: {
           <p className="sub">
             {nextIn === null
               ? 'Esperando datos…'
-              : `Auto-refresco en ${nextIn}s · ${ago !== null && ago < 5 ? 'actualizado ahora' : `hace ${ago}s`}`}
+              : `Auto-refresco en ${nextIn}s · ${refreshedAgo !== null && refreshedAgo < 5 ? 'actualizado ahora' : `hace ${refreshedAgo}s`}`}
           </p>
         </div>
         <div className="head-tools">
@@ -831,12 +1016,22 @@ function Queue(props: {
         </div>
       </div>
 
+      {extDown && ext && (
+        <div className="queue-warn" role="alert">
+          {!ext.seen
+            ? `Hay ${active.length} tareas en cola, pero la extensión de Chrome nunca se ha conectado.`
+            : !ext.online
+              ? `Hay ${active.length} tareas en cola, pero la extensión no da señal desde ${ago(ext.secondsAgo)}. Enciende el ordenador y abre Chrome.`
+              : `Hay ${active.length} tareas en cola, pero la extensión está pausada. Actívala en sus opciones.`}
+        </div>
+      )}
+
       {list.length === 0 ? (
         <p className="empty pad">Aún no hay publicaciones en cola.</p>
       ) : (
         <ul className="task-list">
           {list.map((t) => (
-            <TaskRow key={t.id} t={t} />
+            <TaskRow key={t.id} t={t} actions={props.actions} />
           ))}
         </ul>
       )}
@@ -868,8 +1063,11 @@ function Queue(props: {
 
 function Groups(props: {
   groups: Group[];
+  tasks: Task[];
   onAdd: (name: string, url: string) => Promise<void>;
   onToggle: (id: string, active: boolean) => Promise<void>;
+  onUpdate: (id: string, changes: { name?: string; url?: string }) => Promise<void>;
+  onDelete: (id: string) => Promise<void>;
 }) {
   const [name, setName] = useState('');
   const [url, setUrl] = useState('');
@@ -936,23 +1134,14 @@ function Groups(props: {
         ) : (
           <ul className="rows">
             {props.groups.map((g) => (
-              <li key={g.id}>
-                <div className="row-main">
-                  <strong className="truncate">{g.name}</strong>
-                  <a className="row-sub truncate" href={g.url} target="_blank" rel="noreferrer">
-                    {g.url}
-                  </a>
-                </div>
-                <label className="switch">
-                  <input
-                    type="checkbox"
-                    checked={g.active}
-                    onChange={(e) => props.onToggle(g.id, e.target.checked)}
-                  />
-                  <span className="track" aria-hidden="true" />
-                  <span className="switch-label">{g.active ? 'Activo' : 'Inactivo'}</span>
-                </label>
-              </li>
+              <GroupRow
+                key={g.id}
+                group={g}
+                tasks={props.tasks.filter((t) => t.group_id === g.id)}
+                onToggle={props.onToggle}
+                onUpdate={props.onUpdate}
+                onDelete={props.onDelete}
+              />
             ))}
           </ul>
         )}
@@ -961,9 +1150,122 @@ function Groups(props: {
   );
 }
 
+function GroupRow(props: {
+  group: Group;
+  tasks: Task[];
+  onToggle: (id: string, active: boolean) => Promise<void>;
+  onUpdate: (id: string, changes: { name?: string; url?: string }) => Promise<void>;
+  onDelete: (id: string) => Promise<void>;
+}) {
+  const g = props.group;
+  const [editing, setEditing] = useState(false);
+  const [name, setName] = useState(g.name);
+  const [url, setUrl] = useState(g.url);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState('');
+
+  const pending = props.tasks.filter((t) => t.status === 'pending').length;
+  const running = props.tasks.some((t) => t.status === 'running');
+
+  function startEdit() {
+    setName(g.name);
+    setUrl(g.url);
+    setMsg('');
+    setEditing(true);
+  }
+
+  async function save() {
+    setBusy(true);
+    setMsg('');
+    try {
+      const changes: { name?: string; url?: string } = {};
+      if (name.trim() !== g.name) changes.name = name.trim();
+      if (url.trim() !== g.url) changes.url = url.trim();
+      if (changes.name !== undefined || changes.url !== undefined) await props.onUpdate(g.id, changes);
+      setEditing(false);
+    } catch (e) {
+      setMsg((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function remove() {
+    const parts = [`¿Borrar el grupo «${g.name}»?`];
+    if (pending) parts.push(`Se cancelarán sus ${pending} publicaciones pendientes.`);
+    parts.push('También se borra su historial de publicaciones. No se puede deshacer.');
+    if (!window.confirm(parts.join('\n\n'))) return;
+    setBusy(true);
+    setMsg('');
+    try {
+      await props.onDelete(g.id);
+    } catch (e) {
+      setMsg((e as Error).message);
+      setBusy(false);
+    }
+  }
+
+  if (editing)
+    return (
+      <li className="row-edit">
+        <div className="form-grid">
+          <label className="field">
+            <span>Nombre</span>
+            <input value={name} onChange={(e) => setName(e.target.value)} autoFocus />
+          </label>
+          <label className="field">
+            <span>URL del grupo</span>
+            <input value={url} onChange={(e) => setUrl(e.target.value)} />
+          </label>
+        </div>
+        {msg && <div className="alert">{msg}</div>}
+        <div className="btn-row">
+          <button className="btn btn-primary btn-sm" disabled={busy || !name.trim() || !url.trim()} onClick={save}>
+            {busy ? 'Guardando…' : 'Guardar'}
+          </button>
+          <button className="btn btn-secondary btn-sm" disabled={busy} onClick={() => setEditing(false)}>
+            Cancelar
+          </button>
+        </div>
+      </li>
+    );
+
+  return (
+    <li>
+      <div className="row-main">
+        <strong className="truncate">{g.name}</strong>
+        <a className="row-sub truncate" href={g.url} target="_blank" rel="noreferrer">
+          {g.url}
+        </a>
+        {pending > 0 && <span className="row-sub">{pending} pendiente(s)</span>}
+        {msg && <span className="row-sub err">{msg}</span>}
+      </div>
+      <div className="row-tools">
+        <button className="icon-btn" onClick={startEdit} disabled={busy} aria-label={`Editar ${g.name}`} title="Editar">
+          {Icon.edit}
+        </button>
+        <button
+          className="icon-btn danger"
+          onClick={remove}
+          disabled={busy || running}
+          aria-label={`Borrar ${g.name}`}
+          title={running ? 'Se está publicando en este grupo' : 'Borrar'}
+        >
+          {Icon.trash}
+        </button>
+        <label className="switch">
+          <input type="checkbox" checked={g.active} onChange={(e) => props.onToggle(g.id, e.target.checked)} />
+          <span className="track" aria-hidden="true" />
+          <span className="switch-label">{g.active ? 'Activo' : 'Inactivo'}</span>
+        </label>
+      </div>
+    </li>
+  );
+}
+
 /* ---------- Estado ---------- */
 
-function Status(props: { tasks: Task[]; onRefresh: () => void }) {
+function Status(props: { tasks: Task[]; actions: TaskActions; onRefresh: () => void }) {
   const counts = props.tasks.reduce<Record<string, number>>((acc, t) => {
     acc[t.status] = (acc[t.status] ?? 0) + 1;
     return acc;
@@ -983,7 +1285,7 @@ function Status(props: { tasks: Task[]; onRefresh: () => void }) {
       </div>
 
       <div className="stats">
-        {(['pending', 'running', 'done', 'failed'] as Task['status'][]).map((s) => (
+        {(['pending', 'running', 'done', 'failed', 'cancelled'] as Task['status'][]).map((s) => (
           <div key={s} className={`stat ${s}`}>
             <span className="stat-num mono">{counts[s] ?? 0}</span>
             <span className="stat-label">{STATUS_LABEL[s]}</span>
@@ -1008,6 +1310,7 @@ function Status(props: { tasks: Task[]; onRefresh: () => void }) {
                   {t.attempts > 1 && ` · ${t.attempts} intentos`}
                 </div>
                 {t.error && <div className="task-desc err">{t.error}</div>}
+                <TaskActionsBar t={t} actions={props.actions} all={props.tasks} />
               </div>
               <StatusBadge status={t.status} />
             </li>

@@ -47,6 +47,28 @@ alter table posts add column if not exists max_gap_sec int;
 
 create index if not exists tasks_status_scheduled_idx on tasks (status, scheduled_at);
 
+-- Estado 'cancelled' (cancelada desde el panel). Se rehace la restricción si aún no lo admite.
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conname = 'tasks_status_check' and pg_get_constraintdef(oid) like '%cancelled%'
+  ) then
+    alter table tasks drop constraint if exists tasks_status_check;
+    alter table tasks add constraint tasks_status_check
+      check (status in ('pending', 'running', 'done', 'failed', 'cancelled'));
+  end if;
+end $$;
+
+-- Último latido de la extensión de Chrome (una sola fila)
+create table if not exists extension_status (
+  id int primary key default 1 check (id = 1),
+  last_seen timestamptz not null,
+  version text,
+  enabled boolean not null default true,
+  busy boolean not null default false
+);
+
 -- Imágenes subidas desde el panel. Se guardan en Postgres para no depender de un disco persistente.
 create table if not exists images (
   id uuid primary key default gen_random_uuid(),
