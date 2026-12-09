@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "FB Publisher",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Publica tareas programadas en grupos de Facebook desde tu navegador.",
   "icons": {
     "16": "icons/icon16.png",
@@ -35,7 +35,7 @@
   ],
   "options_page": "options.html",
   "action": {
-    "default_title": "FB Publisher",
+    "default_title": "FB Publisher: abrir la extensión",
     "default_icon": {
       "16": "icons/icon16.png",
       "32": "icons/icon32.png"
