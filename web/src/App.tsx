@@ -115,14 +115,14 @@ function connectionState(
     return {
       label: 'En línea · Extensión sin conectar',
       tone: 'err',
-      title: 'La extensión de Chrome nunca se ha conectado. Revisa su URL y su clave en sus opciones.',
+      title: 'La extensión del navegador (Chrome o Edge) nunca se ha conectado. Revisa su URL y su clave en sus opciones.',
     };
   const detail = `Extensión ${ext.version ? 'v' + ext.version + ' · ' : ''}última señal ${ago(ext.secondsAgo)}`;
   if (!ext.online)
     return {
       label: `En línea · Extensión sin señal ${ago(ext.secondsAgo)}`,
       tone: 'err',
-      title: detail + '. ¿Está el ordenador encendido con Chrome abierto?',
+      title: detail + '. ¿Está el ordenador encendido con el navegador abierto?',
     };
   if (!ext.enabled)
     return { label: 'En línea · Extensión pausada', tone: 'warn', title: detail + '. Actívala en sus opciones.' };
@@ -910,7 +910,7 @@ function Compose(props: {
             `${validSelected.size} tarea(s), una a una con esperas aleatorias de ${paceRange(paceInfo)}` +
               (validSelected.size ? ` · aprox. ${estimateTotal(Math.min(validSelected.size, maxPerDay), paceInfo)} en total` : '') +
               (validSelected.size > maxPerDay ? `; pasadas ${maxPerDay} siguen mañana` : '') +
-              '. Chrome debe seguir abierto con la extensión.'}
+              '. El navegador (Chrome o Edge) debe seguir abierto con la extensión.'}
         </p>
       </div>
     </section>
@@ -1108,9 +1108,9 @@ function Queue(props: {
       {extDown && ext && (
         <div className="queue-warn" role="alert">
           {!ext.seen
-            ? `Hay ${active.length} tareas en cola, pero la extensión de Chrome nunca se ha conectado.`
+            ? `Hay ${active.length} tareas en cola, pero la extensión del navegador nunca se ha conectado.`
             : !ext.online
-              ? `Hay ${active.length} tareas en cola, pero la extensión no da señal desde ${ago(ext.secondsAgo)}. Enciende el ordenador y abre Chrome.`
+              ? `Hay ${active.length} tareas en cola, pero la extensión no da señal desde ${ago(ext.secondsAgo)}. Enciende el ordenador y abre el navegador (Chrome o Edge).`
               : `Hay ${active.length} tareas en cola, pero la extensión está pausada. Actívala en sus opciones.`}
         </div>
       )}
