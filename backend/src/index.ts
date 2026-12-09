@@ -10,9 +10,12 @@ import { assertTimeZone, buildSchedule, type ScheduleOptions } from './schedule.
 const {
   PORT = '3000',
   API_KEY,
-  MAX_PER_DAY = '10',
+  MAX_PER_DAY = '30',
+  // Ritmo «Seguro»: separación aleatoria entre publicaciones (minutos)
   MIN_GAP_MIN = '15',
   MAX_GAP_MIN = '40',
+  // Ritmo que usa el panel si no se elige otro: fast | normal | safe
+  DEFAULT_PACE = 'fast',
   // Zona horaria en la que se cuentan los días del cupo
   TIMEZONE = 'America/Havana',
   // Hora local a la que empieza el día siguiente cuando se llena el cupo
@@ -30,13 +33,24 @@ const STALE_RUNNING_MIN = 10;
 const STALE_ERROR =
   'La extensión no confirmó el resultado. Revisa en Facebook si se publicó antes de volver a programarla.';
 
-const scheduleOptions: ScheduleOptions = {
+// Ritmos que se eligen en el panel al programar cada publicación (esperas en segundos)
+const PACES = {
+  fast: { label: 'Rápido', minSec: 30, maxSec: 180 },
+  normal: { label: 'Normal', minSec: 5 * 60, maxSec: 15 * 60 },
+  safe: { label: 'Seguro', minSec: Math.round(minGapMs / 1000), maxSec: Math.round(maxGapMs / 1000) },
+} as const;
+type Pace = keyof typeof PACES;
+const PACE_IDS = Object.keys(PACES) as [Pace, ...Pace[]];
+if (!PACE_IDS.includes(DEFAULT_PACE as Pace)) throw new Error(`DEFAULT_PACE debe ser uno de: ${PACE_IDS.join(', ')}`);
+const defaultPace = DEFAULT_PACE as Pace;
+
+const scheduleOptionsFor = (pace: Pace): ScheduleOptions => ({
   timeZone: TIMEZONE,
   maxPerDay,
-  minGapMs,
-  maxGapMs,
+  minGapMs: PACES[pace].minSec * 1000,
+  maxGapMs: PACES[pace].maxSec * 1000,
   dayStartHour: Number(DAY_START_HOUR),
-};
+});
 
 const app = express();
 app.use(cors());
@@ -59,6 +73,60 @@ const wrap =
   (fn: (req: Request, res: Response) => Promise<unknown>) =>
   (req: Request, res: Response, next: NextFunction) =>
     fn(req, res).catch(next);
+
+// --- Imágenes ---
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_IMAGES_PER_POST = 4;
+
+/** Tipo real de la imagen según sus primeros bytes (no se confía en la cabecera). */
+function sniffImage(b: Buffer): string | null {
+  if (b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+  if (b.length > 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])))
+    return 'image/png';
+  if (b.length > 6 && ['GIF87a', 'GIF89a'].includes(b.subarray(0, 6).toString('latin1'))) return 'image/gif';
+  if (b.length > 12 && b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WEBP')
+    return 'image/webp';
+  return null;
+}
+
+// Subida: el cuerpo es el archivo tal cual (Content-Type: image/...)
+api.post(
+  '/images',
+  express.raw({ type: 'image/*', limit: MAX_IMAGE_BYTES }),
+  wrap(async (req, res) => {
+    const body = req.body;
+    if (!Buffer.isBuffer(body) || body.length === 0) {
+      return res.status(400).json({ error: 'Envía el archivo de imagen en el cuerpo (Content-Type: image/...)' });
+    }
+    const mime = sniffImage(body);
+    if (!mime) return res.status(415).json({ error: 'Formato no admitido: usa JPG, PNG, WEBP o GIF' });
+    const { rows } = await pool.query(
+      'insert into images (mime, size, data) values ($1, $2, $3) returning id',
+      [mime, body.length, body],
+    );
+    res.status(201).json({ id: rows[0].id, path: `/images/${rows[0].id}`, mime, size: body.length });
+  }),
+);
+
+// Descarga pública: el id es un UUID imposible de adivinar y la imagen se va a publicar en Facebook.
+// Es pública para que el panel pueda mostrarla en <img> (que no envía x-api-key).
+app.get(
+  '/images/:id',
+  wrap(async (req, res) => {
+    if (!z.string().uuid().safeParse(req.params.id).success) return res.status(404).end();
+    const { rows } = await pool.query('select mime, data from images where id = $1', [req.params.id]);
+    if (!rows[0]) return res.status(404).end();
+    res.set('Content-Type', rows[0].mime);
+    res.set('Cache-Control', 'public, max-age=31536000, immutable');
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.send(rows[0].data);
+  }),
+);
+
+// --- Configuración que muestra el panel ---
+api.get('/config', (_req, res) =>
+  res.json({ maxPerDay, maxImagesPerPost: MAX_IMAGES_PER_POST, timeZone: TIMEZONE, defaultPace, paces: PACES }),
+);
 
 // --- Grupos ---
 api.get(
@@ -116,10 +184,12 @@ api.patch(
 // --- Publicaciones: crea el post y una tarea por grupo con horas escalonadas ---
 const postSchema = z.object({
   content: z.string().min(1),
-  imageUrls: z.array(z.string().url()).default([]),
+  imageUrls: z.array(z.string().url()).max(MAX_IMAGES_PER_POST).default([]),
   groupIds: z.array(z.string().uuid()).min(1),
   // Texto distinto por grupo (opcional): { [groupId]: 'texto' }
   variants: z.record(z.string()).default({}),
+  // Espera aleatoria entre los grupos de esta publicación
+  pace: z.enum(PACE_IDS).default(defaultPace),
 });
 
 const randomBetween = (min: number, max: number) => min + Math.random() * (max - min);
@@ -132,7 +202,7 @@ api.post(
   wrap(async (req, res) => {
     const parsed = postSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
-    const { content, imageUrls, groupIds, variants } = parsed.data;
+    const { content, imageUrls, groupIds, variants, pace } = parsed.data;
 
     // Orden aleatorio de grupos para no seguir siempre el mismo patrón
     const shuffled = [...groupIds].sort(() => Math.random() - 0.5);
@@ -159,15 +229,16 @@ api.post(
          group by 1`,
         [TIMEZONE],
       );
-      const schedule = buildSchedule(shuffled.length, scheduleOptions, {
+      const schedule = buildSchedule(shuffled.length, scheduleOptionsFor(pace), {
         now: new Date(),
         anchor: anchorRows[0].anchor ? new Date(anchorRows[0].anchor) : null,
         usedByDay: Object.fromEntries(dayRows.map((r: { day: string; n: number }) => [r.day, r.n])),
       });
 
       const { rows: postRows } = await client.query(
-        'insert into posts (content, image_urls) values ($1, $2) returning *',
-        [content, imageUrls],
+        `insert into posts (content, image_urls, min_gap_sec, max_gap_sec)
+         values ($1, $2, $3, $4) returning *`,
+        [content, imageUrls, PACES[pace].minSec, PACES[pace].maxSec],
       );
       const post = postRows[0];
       const tasks = [];
@@ -239,26 +310,40 @@ api.get(
            and coalesce(done_at, started_at) >= date_trunc('day', now() at time zone $1) at time zone $1`,
         [TIMEZONE, STALE_ERROR],
       );
-      // Hueco mínimo desde la última vez que se abrió un grupo, aunque haya tareas atrasadas
-      // (por ejemplo, si Chrome estuvo cerrado) o sean de publicaciones distintas
-      const { rows: recent } = await client.query(
-        `select 1 from tasks where started_at > now() - ($1 || ' milliseconds')::interval limit 1`,
-        [minGapMs],
+      if (running.length || quota[0].n >= maxPerDay) {
+        await client.query('commit');
+        return res.json({ task: null });
+      }
+
+      // Siguiente tarea vencida y la espera mínima de su publicación
+      // (las publicaciones anteriores a los ritmos no la tienen y usan la del ritmo «Seguro»)
+      const { rows: next } = await client.query(
+        `select t.id, coalesce(p.min_gap_sec, $1)::int as gap_sec
+         from tasks t
+         join groups g on g.id = t.group_id
+         join posts p on p.id = t.post_id
+         where t.status = 'pending' and t.scheduled_at <= now() and g.active
+         order by t.scheduled_at limit 1`,
+        [PACES.safe.minSec],
       );
-      if (running.length || recent.length || quota[0].n >= maxPerDay) {
+      // Espera mínima desde la última vez que se abrió un grupo, aunque haya tareas atrasadas
+      // (por ejemplo, si Chrome estuvo cerrado) o sean de publicaciones distintas
+      const { rows: recent } = next[0]
+        ? await client.query(
+            `select 1 from tasks where started_at > now() - make_interval(secs => $1) limit 1`,
+            [next[0].gap_sec],
+          )
+        : { rows: [] };
+      if (!next[0] || recent.length) {
         await client.query('commit');
         return res.json({ task: null });
       }
 
       const { rows } = await client.query(
         `update tasks set status = 'running', attempts = attempts + 1, started_at = now()
-         where id = (
-           select t.id from tasks t
-           join groups g on g.id = t.group_id
-           where t.status = 'pending' and t.scheduled_at <= now() and g.active
-           order by t.scheduled_at limit 1
-         )
+         where id = $1
          returning id, group_id, post_id, content_variant`,
+        [next[0].id],
       );
       await client.query('commit');
       if (!rows[0]) return res.json({ task: null });
@@ -333,7 +418,12 @@ app.use(express.static(publicDir));
 
 app.use(api);
 
-app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+app.use((err: Error & { type?: string; status?: number }, _req: Request, res: Response, _next: NextFunction) => {
+  // Errores al leer el cuerpo (demasiado grande, JSON mal formado): son del cliente, no del servidor
+  if (err.type === 'entity.too.large') {
+    return res.status(413).json({ error: `El archivo supera el máximo de ${MAX_IMAGE_BYTES / 1024 / 1024} MB` });
+  }
+  if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'Cuerpo de la petición no válido' });
   console.error(err);
   res.status(500).json({ error: 'Error interno del servidor' });
 });

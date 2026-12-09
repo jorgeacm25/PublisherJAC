@@ -41,7 +41,20 @@ create table if not exists tasks (
 
 alter table tasks add column if not exists started_at timestamptz;
 
+-- Espera aleatoria entre grupos elegida al programar (segundos). Null en publicaciones antiguas.
+alter table posts add column if not exists min_gap_sec int;
+alter table posts add column if not exists max_gap_sec int;
+
 create index if not exists tasks_status_scheduled_idx on tasks (status, scheduled_at);
+
+-- Imágenes subidas desde el panel. Se guardan en Postgres para no depender de un disco persistente.
+create table if not exists images (
+  id uuid primary key default gen_random_uuid(),
+  mime text not null,
+  size int not null,
+  data bytea not null,
+  created_at timestamptz not null default now()
+);
 `;
 
 export async function migrate() {

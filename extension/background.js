@@ -1,10 +1,10 @@
-// Service worker: consulta tareas vencidas y las ejecuta una a una.
+// Service worker: consulta tareas vencidas cada 30 s (mínimo de Chrome) y las ejecuta una a una.
 
 const ALARM = 'poll-tasks';
 let busy = false;
 
-chrome.runtime.onInstalled.addListener(() => chrome.alarms.create(ALARM, { periodInMinutes: 1 }));
-chrome.runtime.onStartup.addListener(() => chrome.alarms.create(ALARM, { periodInMinutes: 1 }));
+chrome.runtime.onInstalled.addListener(() => chrome.alarms.create(ALARM, { periodInMinutes: 0.5 }));
+chrome.runtime.onStartup.addListener(() => chrome.alarms.create(ALARM, { periodInMinutes: 0.5 }));
 chrome.alarms.onAlarm.addListener((a) => a.name === ALARM && poll());
 
 async function getConfig() {
@@ -85,11 +85,33 @@ async function sendToTab(tabId, message, retries = 5) {
   throw new Error('El script de la página no respondió');
 }
 
+// Descarga las imágenes antes de abrir Facebook: si alguna falla, la tarea falla sin tocar el grupo.
+// Se envían como data URL porque los mensajes entre la extensión y la página solo admiten JSON.
+async function downloadImages(urls = []) {
+  const images = [];
+  for (let i = 0; i < urls.length; i++) {
+    const res = await fetch(urls[i]);
+    if (!res.ok) throw new Error(`No se pudo descargar la imagen ${i + 1} (HTTP ${res.status})`);
+    const blob = await res.blob();
+    if (!blob.type.startsWith('image/')) throw new Error(`La imagen ${i + 1} no es una imagen válida`);
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    let binary = '';
+    for (let j = 0; j < bytes.length; j += 0x8000) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(j, j + 0x8000));
+    }
+    const dataUrl = `data:${blob.type};base64,${btoa(binary)}`;
+    const ext = blob.type.split('/')[1].replace('jpeg', 'jpg');
+    images.push({ name: `imagen-${i + 1}.${ext}`, type: blob.type, dataUrl });
+  }
+  return images;
+}
+
 async function runTask(task) {
+  const images = await downloadImages(task.imageUrls);
   const tab = await chrome.tabs.create({ url: task.groupUrl, active: false });
   try {
     await waitForTabComplete(tab.id);
-    const result = await sendToTab(tab.id, { type: 'PUBLISH', text: task.text });
+    const result = await sendToTab(tab.id, { type: 'PUBLISH', text: task.text, images });
     if (!result || !result.ok) throw new Error(result?.error || 'No se pudo publicar');
   } finally {
     // Pequeña espera para que Facebook termine de enviar antes de cerrar

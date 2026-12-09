@@ -87,7 +87,9 @@ export function buildSchedule(
   const between = (min: number, max: number) => min + rnd() * (max - min);
   const used = { ...ctx.usedByDay };
 
-  let cursor = new Date(ctx.now.getTime() + between(60_000, 5 * 60_000));
+  // Primera espera: la del ritmo, sin pasar de 1–5 min (en «Rápido» queda en 30 s–3 min)
+  const firstDelay = between(Math.min(opts.minGapMs, 60_000), Math.min(opts.maxGapMs, 5 * 60_000));
+  let cursor = new Date(ctx.now.getTime() + firstDelay);
   if (ctx.anchor) {
     const afterAnchor = ctx.anchor.getTime() + between(opts.minGapMs, opts.maxGapMs);
     if (afterAnchor > cursor.getTime()) cursor = new Date(afterAnchor);
