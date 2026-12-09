@@ -77,6 +77,28 @@ create table if not exists images (
   data bytea not null,
   created_at timestamptz not null default now()
 );
+
+-- Resultado comprobado por la extensión: published | pending_approval | unverified, y el aviso leído
+alter table tasks add column if not exists outcome text;
+alter table tasks add column if not exists evidence text;
+
+-- Registro paso a paso de cada tarea (lo escriben el backend y la extensión)
+create table if not exists task_events (
+  id bigserial primary key,
+  task_id uuid not null references tasks(id) on delete cascade,
+  at timestamptz not null default now(),
+  step text not null,
+  status text not null check (status in ('ok', 'error', 'info')),
+  detail text
+);
+create index if not exists task_events_task_idx on task_events (task_id, id);
+
+-- Textos y selectores de Facebook editados desde el panel (una sola fila; si no hay, se usan los de fábrica)
+create table if not exists fb_settings (
+  id int primary key default 1 check (id = 1),
+  config jsonb not null,
+  updated_at timestamptz not null default now()
+);
 `;
 
 export async function migrate() {

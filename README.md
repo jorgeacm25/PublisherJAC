@@ -29,7 +29,7 @@ Crea una publicación una vez y se publica en varios grupos de Facebook en horar
   (o pegándolas si ese botón no aparece). Si Facebook no muestra las vistas previas, **no publica** y la
   tarea falla, para no salir solo con el texto. Si eso pasa, revisa los textos de `PHOTO_BUTTON_LABELS`
   en `extension/content.js`.
-- Tras actualizar la extensión, recárgala en `chrome://extensions` (versión 0.4.0 o posterior).
+- Tras actualizar la extensión, recárgala en `chrome://extensions` (versión 0.5.0 o posterior).
 
 ## Despliegue en Railway
 
@@ -64,6 +64,42 @@ manda sobre el valor por defecto: súbelo allí para publicar en más de 10 grup
 - **Estado de la extensión:** la extensión avisa al servidor cada 30 s. La barra superior muestra
   «Extensión activa», «publicando», «pausada» o «sin señal hace …», y la cola avisa si hay tareas
   esperando y la extensión no responde (por ejemplo, con el ordenador apagado).
+
+## Resultado y registro de cada publicación
+
+- Tras pulsar «Publicar», la extensión lee el aviso de Facebook y guarda el resultado en la tarea:
+  **Confirmada por Facebook**, **En revisión** (pendiente de aprobación del administrador) o
+  **Sin aviso de Facebook** (la ventana se cerró, pero no apareció ningún aviso reconocible). El texto del
+  aviso queda como prueba.
+- En **Estado → Ver registro** se ve cada paso con su hora: entregada a la extensión, descargar imágenes,
+  abrir el grupo, abrir la ventana de publicar, escribir, adjuntar, pulsar «Publicar», aviso de Facebook y
+  resultado. Si algo falla, el paso aparece en rojo con el motivo.
+
+## Textos de Facebook
+
+En **Conexión → Textos de Facebook** están los textos y selectores con los que la extensión reconoce los
+botones y avisos («Escribe algo…», «Publicar», «Foto/video», avisos de publicación, de aprobación y de
+error). La extensión los descarga en cada publicación: si Facebook cambia un texto, se corrige ahí y no hace
+falta tocar ni recargar la extensión. «Restaurar los de fábrica» vuelve a los valores iniciales.
+
+## Equipo siempre encendido
+
+La extensión solo publica mientras Chrome está abierto. Lo más práctico es dejar un equipo dedicado
+(un portátil viejo o un mini PC) en casa:
+
+1. **Instala Chrome**, inicia sesión en Facebook con la cuenta que publica y carga la extensión
+   (`chrome://extensions` → modo desarrollador → «Cargar descomprimida»). Ponle la URL y la clave en sus opciones.
+2. **Que no se suspenda:** Configuración de Windows → Sistema → Energía → «Suspender» y «Apagar la pantalla»
+   en **Nunca** (con el portátil enchufado). Si es portátil, en Panel de control → Opciones de energía →
+   «Elegir el comportamiento al cerrar la tapa» → **No hacer nada**.
+3. **Que Chrome arranque solo:** pulsa Win + R, escribe `shell:startup` y crea ahí un acceso directo a Chrome.
+   En Chrome → Configuración → «Al abrir» elige **Continuar donde lo dejaste**.
+4. **Que Windows no reinicie por sorpresa:** Windows Update → Opciones avanzadas → «Horas activas» que cubran
+   el horario de publicación. Si se reinicia, Chrome vuelve a abrirse solo por el paso 3.
+5. **Deja una ventana de Chrome abierta** (puede estar minimizada). La extensión abre los grupos en pestañas
+   de fondo y las cierra al terminar.
+6. **Compruébalo desde el móvil:** en el panel, arriba debe poner «En línea · Extensión activa». Si pone
+   «sin señal hace …», el equipo está apagado, suspendido o sin internet; la cola también lo avisa.
 
 ## Ritmo de publicación
 

@@ -7,6 +7,7 @@ import { z } from 'zod';
 import type { PoolClient } from 'pg';
 import { migrate, pool } from './db.js';
 import { assertTimeZone, buildSchedule, type ScheduleOptions } from './schedule.js';
+import { DEFAULT_FB_CONFIG, fbConfigSchema } from './fbconfig.js';
 
 const {
   PORT = '3000',
@@ -320,6 +321,7 @@ api.get(
   wrap(async (_req, res) => {
     const { rows } = await pool.query(`
       select t.id, t.post_id, t.group_id, t.status, t.scheduled_at, t.done_at, t.attempts, t.error,
+             t.outcome, t.evidence,
              json_build_object('name', g.name, 'url', g.url) as groups,
              json_build_object('content', p.content) as posts
       from tasks t
@@ -333,6 +335,29 @@ api.get(
 );
 
 // --- Panel: cancelar y reintentar ---
+type Queryable = { query: (text: string, values?: unknown[]) => Promise<unknown> };
+
+/** Añade una línea al registro de la tarea. Nunca hace fallar la operación principal. */
+async function logEvent(
+  db: Queryable,
+  taskId: string,
+  step: string,
+  status: 'ok' | 'error' | 'info',
+  detail?: string | null,
+  at?: string,
+) {
+  try {
+    // Una hora enviada por la extensión solo se acepta si es razonable (última hora, no futura)
+    const when = at && Math.abs(Date.now() - Date.parse(at)) < 3_600_000 ? at : null;
+    await db.query(
+      'insert into task_events (task_id, step, status, detail, at) values ($1, $2, $3, $4, coalesce($5::timestamptz, now()))',
+      [taskId, step, status, detail ? detail.slice(0, 1000) : null, when],
+    );
+  } catch (e) {
+    console.error('No se pudo guardar el registro de la tarea', e);
+  }
+}
+
 // Cancela una tarea pendiente (las que se están publicando no se pueden parar)
 api.post(
   '/tasks/:id/cancel',
@@ -344,6 +369,7 @@ api.post(
       [req.params.id],
     );
     if (!rows[0]) return res.status(409).json({ error: 'Solo se pueden cancelar tareas pendientes' });
+    await logEvent(pool, req.params.id, 'cancel', 'info', 'Cancelada desde el panel');
     res.json({ ok: true });
   }),
 );
@@ -353,11 +379,12 @@ api.post(
   '/posts/:id/cancel',
   wrap(async (req, res) => {
     if (!isUuid(req.params.id)) return res.status(404).json({ error: 'Publicación no encontrada' });
-    const { rowCount } = await pool.query(
-      "update tasks set status = 'cancelled', error = null where post_id = $1 and status = 'pending'",
+    const { rows } = await pool.query(
+      "update tasks set status = 'cancelled', error = null where post_id = $1 and status = 'pending' returning id",
       [req.params.id],
     );
-    res.json({ ok: true, cancelled: rowCount ?? 0 });
+    for (const r of rows) await logEvent(pool, r.id, 'cancel', 'info', 'Cancelada con toda la publicación');
+    res.json({ ok: true, cancelled: rows.length });
   }),
 );
 
@@ -388,10 +415,12 @@ api.post(
       const gaps = t.min_gap_sec ? { minSec: t.min_gap_sec, maxSec: t.max_gap_sec } : PACES.safe;
       const [at] = await nextSlots(client, 1, gaps);
       await client.query(
-        `update tasks set status = 'pending', attempts = 0, error = null, done_at = null, scheduled_at = $2
+        `update tasks set status = 'pending', attempts = 0, error = null, done_at = null,
+           outcome = null, evidence = null, scheduled_at = $2
          where id = $1`,
         [req.params.id, at],
       );
+      await logEvent(client, req.params.id, 'retry', 'info', `Reprogramada para ${at.toISOString()}`);
       await client.query('commit');
       res.json({ ok: true, scheduledAt: at, groupActive: t.active });
     } catch (e) {
@@ -400,6 +429,79 @@ api.post(
     } finally {
       client.release();
     }
+  }),
+);
+
+// --- Registro paso a paso ---
+const eventSchema = z.object({
+  step: z.string().trim().min(1).max(40),
+  status: z.enum(['ok', 'error', 'info']),
+  detail: z.string().max(1000).optional(),
+  at: z.string().datetime().optional(),
+});
+
+// La extensión informa de cada paso (abrir el grupo, escribir, adjuntar, publicar, confirmar…)
+api.post(
+  '/tasks/:id/events',
+  wrap(async (req, res) => {
+    if (!isUuid(req.params.id)) return res.status(404).json({ error: 'Tarea no encontrada' });
+    const parsed = eventSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+    const { rows } = await pool.query('select 1 from tasks where id = $1', [req.params.id]);
+    if (!rows[0]) return res.status(404).json({ error: 'Tarea no encontrada' });
+    await logEvent(pool, req.params.id, parsed.data.step, parsed.data.status, parsed.data.detail, parsed.data.at);
+    res.status(201).json({ ok: true });
+  }),
+);
+
+api.get(
+  '/tasks/:id/events',
+  wrap(async (req, res) => {
+    if (!isUuid(req.params.id)) return res.status(404).json({ error: 'Tarea no encontrada' });
+    const { rows } = await pool.query(
+      'select at, step, status, detail from task_events where task_id = $1 order by id',
+      [req.params.id],
+    );
+    res.json(rows);
+  }),
+);
+
+// --- Textos y selectores de Facebook (editables desde el panel, los descarga la extensión) ---
+api.get(
+  '/fb-config',
+  wrap(async (_req, res) => {
+    const { rows } = await pool.query('select config, updated_at from fb_settings where id = 1');
+    // Lo guardado se completa con los valores de fábrica por si faltan claves nuevas
+    const saved = rows[0] ? fbConfigSchema.partial().safeParse(rows[0].config) : null;
+    const config = {
+      ...DEFAULT_FB_CONFIG,
+      ...(saved?.success ? saved.data : {}),
+      selectors: { ...DEFAULT_FB_CONFIG.selectors, ...(saved?.success ? saved.data.selectors : {}) },
+    };
+    res.json({ config, custom: !!rows[0], updatedAt: rows[0]?.updated_at ?? null, defaults: DEFAULT_FB_CONFIG });
+  }),
+);
+
+api.put(
+  '/fb-config',
+  wrap(async (req, res) => {
+    const parsed = fbConfigSchema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+    await pool.query(
+      `insert into fb_settings (id, config, updated_at) values (1, $1, now())
+       on conflict (id) do update set config = $1, updated_at = now()`,
+      [JSON.stringify(parsed.data)],
+    );
+    res.json({ ok: true, config: parsed.data });
+  }),
+);
+
+// Vuelve a los valores de fábrica
+api.delete(
+  '/fb-config',
+  wrap(async (_req, res) => {
+    await pool.query('delete from fb_settings where id = 1');
+    res.json({ ok: true, config: DEFAULT_FB_CONFIG });
   }),
 );
 
@@ -460,11 +562,14 @@ api.get(
 
       // Tareas atascadas en 'running': la extensión pudo publicar y no llegar a avisar,
       // así que no se reintentan solas (evita publicar dos veces). Quedan como fallidas para revisar.
-      await client.query(
+      const { rows: stale } = await client.query(
         `update tasks set status = 'failed', error = $2
-         where status = 'running' and started_at < now() - ($1 || ' minutes')::interval`,
+         where status = 'running' and started_at < now() - ($1 || ' minutes')::interval returning id`,
         [STALE_RUNNING_MIN, STALE_ERROR],
       );
+      for (const r of stale) {
+        await logEvent(client, r.id, 'stale', 'error', `Sin respuesta de la extensión en ${STALE_RUNNING_MIN} min`);
+      }
 
       const { rows: running } = await client.query(
         "select 1 from tasks where status = 'running' limit 1",
@@ -508,9 +613,10 @@ api.get(
       const { rows } = await client.query(
         `update tasks set status = 'running', attempts = attempts + 1, started_at = now()
          where id = $1
-         returning id, group_id, post_id, content_variant`,
+         returning id, group_id, post_id, content_variant, attempts`,
         [next[0].id],
       );
+      if (rows[0]) await logEvent(client, rows[0].id, 'picked', 'info', `Intento ${rows[0].attempts}`);
       await client.query('commit');
       if (!rows[0]) return res.json({ task: null });
 
@@ -539,14 +645,26 @@ api.get(
 );
 
 // --- Extensión: reportar resultado ---
-const resultSchema = z.object({ ok: z.boolean(), error: z.string().optional() });
+const resultSchema = z.object({
+  ok: z.boolean(),
+  error: z.string().optional(),
+  // Lo que comprobó la extensión tras pulsar «Publicar»
+  outcome: z.enum(['published', 'pending_approval', 'unverified']).optional(),
+  evidence: z.string().max(500).optional(),
+});
+
+const OUTCOME_TEXT = {
+  published: 'Facebook confirmó la publicación',
+  pending_approval: 'Pendiente de aprobación del administrador',
+  unverified: 'Publicada, sin aviso de Facebook que lo confirme',
+} as const;
 
 api.post(
   '/tasks/:id/result',
   wrap(async (req, res) => {
     const parsed = resultSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
-    const { ok, error } = parsed.data;
+    const { ok, error, outcome, evidence } = parsed.data;
     if (!z.string().uuid().safeParse(req.params.id).success) {
       return res.status(400).json({ error: 'Id de tarea no válido' });
     }
@@ -556,10 +674,14 @@ api.post(
     let rowCount: number | null;
     if (ok) {
       ({ rowCount } = await pool.query(
-        `update tasks set status = 'done', done_at = now(), error = null
+        `update tasks set status = 'done', done_at = now(), error = null, outcome = $3, evidence = $4
          where id = $1 and (status = 'running' or (status = 'failed' and error = $2))`,
-        [req.params.id, STALE_ERROR],
+        [req.params.id, STALE_ERROR, outcome ?? 'unverified', evidence ?? null],
       ));
+      if (rowCount) {
+        const o = outcome ?? 'unverified';
+        await logEvent(pool, req.params.id, 'result', o === 'unverified' ? 'info' : 'ok', OUTCOME_TEXT[o] + (evidence ? `: «${evidence}»` : ''));
+      }
     } else {
       // Hasta 2 intentos; luego se marca como fallida
       const retryAt = new Date(Date.now() + randomBetween(10, 20) * 60_000);
@@ -568,9 +690,13 @@ api.post(
            status = case when attempts < 2 then 'pending' else 'failed' end,
            scheduled_at = case when attempts < 2 then $2 else scheduled_at end,
            error = $3
-         where id = $1 and status = 'running'`,
+         where id = $1 and status = 'running'
+         returning status`,
         [req.params.id, retryAt, error ?? 'Error desconocido'],
       ));
+      if (rowCount) {
+        await logEvent(pool, req.params.id, 'result', 'error', error ?? 'Error desconocido');
+      }
     }
     // 200 en ambos casos para que la extensión no lo trate como un fallo de red
     res.json({ ok: true, applied: (rowCount ?? 0) > 0 });

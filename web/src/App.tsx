@@ -7,6 +7,9 @@ import {
   type Group,
   type AppConfig,
   type ExtensionStatus,
+  type FbConfig,
+  type FbConfigResponse,
+  type TaskEvent,
   type Pace,
   type PaceInfo,
   type Task,
@@ -66,6 +69,23 @@ const STATUS_LABEL: Record<Task['status'], string> = {
   done: 'Publicada',
   failed: 'Falló',
   cancelled: 'Cancelada',
+};
+
+const STEP_LABEL: Record<string, string> = {
+  picked: 'Entregada a la extensión',
+  fb_config: 'Textos de Facebook',
+  download_images: 'Descargar imágenes',
+  open_group: 'Abrir el grupo',
+  page: 'Script de la página',
+  open_composer: 'Abrir la ventana de publicar',
+  type_text: 'Escribir el texto',
+  attach_images: 'Adjuntar imágenes',
+  click_post: 'Pulsar «Publicar»',
+  confirm: 'Aviso de Facebook',
+  result: 'Resultado',
+  stale: 'Sin respuesta',
+  cancel: 'Cancelada',
+  retry: 'Reintentada',
 };
 
 /** "hace 40 s", "hace 5 min", "hace 2 h", "hace 3 días" */
@@ -136,7 +156,9 @@ function relative(iso: string) {
 function describe(t: Task) {
   switch (t.status) {
     case 'done':
-      return `Publicada a las ${hhmm(t.done_at)} vía extensión`;
+      if (t.outcome === 'pending_approval') return `Enviada a las ${hhmm(t.done_at)} · pendiente de aprobación del admin`;
+      if (t.outcome === 'published') return `Publicada a las ${hhmm(t.done_at)} · confirmada por Facebook`;
+      return `Publicada a las ${hhmm(t.done_at)} · sin aviso de Facebook`;
     case 'running':
       return 'Publicando en Facebook…';
     case 'pending':
@@ -426,17 +448,24 @@ export default function App() {
           />
         )}
 
-        {tab === 'estado' && <Status tasks={tasks} actions={taskActions} onRefresh={refreshTasks} />}
+        {tab === 'estado' && (
+          <Status tasks={tasks} actions={taskActions} onRefresh={refreshTasks} loadEvents={api.taskEvents} />
+        )}
 
         {tab === 'conexion' && (
-          <Connection
-            config={config}
-            onSave={(c) => {
-              saveConfig(c);
-              setConfig(c);
-              setTab('publicar');
-            }}
-          />
+          <div className="stack">
+            <Connection
+              config={config}
+              onSave={(c) => {
+                saveConfig(c);
+                setConfig(c);
+                setTab('publicar');
+              }}
+            />
+            {configured && (
+              <FbTexts load={api.fbConfig} save={api.saveFbConfig} reset={api.resetFbConfig} />
+            )}
+          </div>
         )}
       </main>
     </div>
@@ -949,17 +978,56 @@ function TaskRow({ t, actions }: { t: Task; actions: TaskActions }) {
         <div className={`task-desc ${t.status === 'failed' ? 'err' : ''}`}>{describe(t)}</div>
         <TaskActionsBar t={t} actions={actions} />
       </div>
-      <StatusBadge status={t.status} />
+      <StatusBadge status={t.status} outcome={t.outcome} />
     </li>
   );
 }
 
-function StatusBadge({ status }: { status: Task['status'] }) {
+function StatusBadge({ status, outcome }: { status: Task['status']; outcome?: Task['outcome'] }) {
+  if (status === 'done' && outcome === 'pending_approval')
+    return (
+      <span className="badge review" title="Facebook la dejó pendiente de aprobación del administrador">
+        En revisión
+      </span>
+    );
   return (
     <span className={`badge ${status}`}>
       {status === 'running' && <span className="pulse" aria-hidden="true" />}
       {STATUS_LABEL[status]}
     </span>
+  );
+}
+
+/** Registro paso a paso de una tarea (se carga al desplegarlo). */
+function TaskLog({ taskId, load }: { taskId: string; load: (id: string) => Promise<TaskEvent[]> }) {
+  const [events, setEvents] = useState<TaskEvent[] | null>(null);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    let alive = true;
+    load(taskId)
+      .then((e) => alive && setEvents(e))
+      .catch((e: Error) => alive && setError(e.message));
+    return () => {
+      alive = false;
+    };
+  }, [taskId, load]);
+
+  if (error) return <div className="task-log err small">No se pudo cargar el registro: {error}</div>;
+  if (!events) return <div className="task-log muted small">Cargando registro…</div>;
+  if (events.length === 0) return <div className="task-log muted small">Sin registro todavía.</div>;
+  return (
+    <ol className="task-log">
+      {events.map((e, i) => (
+        <li key={i} className={e.status}>
+          <span className="log-time mono">{new Date(e.at).toLocaleTimeString('es', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</span>
+          <span className="log-dot" aria-hidden="true" />
+          <span className="log-body">
+            <strong>{STEP_LABEL[e.step] ?? e.step}</strong>
+            {e.detail && <span className="log-detail">{e.detail}</span>}
+          </span>
+        </li>
+      ))}
+    </ol>
   );
 }
 
@@ -1265,7 +1333,20 @@ function GroupRow(props: {
 
 /* ---------- Estado ---------- */
 
-function Status(props: { tasks: Task[]; actions: TaskActions; onRefresh: () => void }) {
+function Status(props: {
+  tasks: Task[];
+  actions: TaskActions;
+  onRefresh: () => void;
+  loadEvents: (id: string) => Promise<TaskEvent[]>;
+}) {
+  const [open, setOpen] = useState<Set<string>>(new Set());
+  const toggle = (id: string) =>
+    setOpen((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
   const counts = props.tasks.reduce<Record<string, number>>((acc, t) => {
     acc[t.status] = (acc[t.status] ?? 0) + 1;
     return acc;
@@ -1309,13 +1390,199 @@ function Status(props: { tasks: Task[]; actions: TaskActions; onRefresh: () => v
                   {t.status === 'done' ? `Publicada: ${fmt(t.done_at)}` : `Programada: ${fmt(t.scheduled_at)}`}
                   {t.attempts > 1 && ` · ${t.attempts} intentos`}
                 </div>
+                {t.status === 'done' && (
+                  <div className={`task-desc ${t.outcome === 'pending_approval' ? 'warn' : ''}`}>
+                    {t.outcome === 'pending_approval'
+                      ? 'Pendiente de aprobación del administrador'
+                      : t.outcome === 'published'
+                        ? 'Confirmada por Facebook'
+                        : 'Sin aviso de Facebook que lo confirme'}
+                    {t.evidence && <span className="evidence"> · «{t.evidence}»</span>}
+                  </div>
+                )}
                 {t.error && <div className="task-desc err">{t.error}</div>}
-                <TaskActionsBar t={t} actions={props.actions} all={props.tasks} />
+                <div className="task-actions">
+                  <TaskActionsBar t={t} actions={props.actions} all={props.tasks} />
+                  <button className="btn-mini ghost" onClick={() => toggle(t.id)} aria-expanded={open.has(t.id)}>
+                    {open.has(t.id) ? 'Ocultar registro' : 'Ver registro'}
+                  </button>
+                </div>
+                {open.has(t.id) && <TaskLog taskId={t.id} load={props.loadEvents} />}
               </div>
-              <StatusBadge status={t.status} />
+              <StatusBadge status={t.status} outcome={t.outcome} />
             </li>
           ))}
         </ul>
+      )}
+    </section>
+  );
+}
+
+/* ---------- Textos de Facebook ---------- */
+
+const FB_LISTS: { key: Exclude<keyof FbConfig, 'selectors'>; label: string; help: string }[] = [
+  { key: 'openComposerTexts', label: 'Abrir la ventana de publicar', help: 'El botón del grupo empieza por alguno de estos textos' },
+  { key: 'postButtonLabels', label: 'Botón «Publicar»', help: 'Texto exacto del botón que publica' },
+  { key: 'photoButtonLabels', label: 'Botón de fotos', help: 'Texto exacto del botón para adjuntar imágenes' },
+  { key: 'successTexts', label: 'Avisos de publicación correcta', help: 'Frases del aviso que confirma que salió' },
+  { key: 'pendingApprovalTexts', label: 'Avisos de pendiente de aprobación', help: 'Frases que indican que un admin debe aprobarla' },
+  { key: 'errorTexts', label: 'Avisos de error', help: 'Frases de error dentro de la ventana de publicar' },
+];
+
+const FB_SELECTORS: { key: keyof FbConfig['selectors']; label: string }[] = [
+  { key: 'dialog', label: 'Ventana de publicar' },
+  { key: 'textbox', label: 'Cuadro de texto' },
+  { key: 'notices', label: 'Zonas de avisos' },
+];
+
+type FbDraft = Record<Exclude<keyof FbConfig, 'selectors'>, string> & FbConfig['selectors'];
+
+const toDraft = (c: FbConfig): FbDraft => ({
+  ...(Object.fromEntries(FB_LISTS.map(({ key }) => [key, c[key].join('\n')])) as Record<
+    Exclude<keyof FbConfig, 'selectors'>,
+    string
+  >),
+  ...c.selectors,
+});
+
+const fromDraft = (d: FbDraft): FbConfig => ({
+  ...(Object.fromEntries(
+    FB_LISTS.map(({ key }) => [
+      key,
+      d[key]
+        .split('\n')
+        .map((x) => x.trim().toLowerCase())
+        .filter(Boolean),
+    ]),
+  ) as Record<Exclude<keyof FbConfig, 'selectors'>, string[]>),
+  selectors: { dialog: d.dialog.trim(), textbox: d.textbox.trim(), notices: d.notices.trim() },
+});
+
+/** Textos y selectores con los que la extensión reconoce Facebook. Se corrigen aquí sin tocar la extensión. */
+function FbTexts(props: {
+  load: () => Promise<FbConfigResponse>;
+  save: (c: FbConfig) => Promise<unknown>;
+  reset: () => Promise<unknown>;
+}) {
+  const [info, setInfo] = useState<FbConfigResponse | null>(null);
+  const [draft, setDraft] = useState<FbDraft | null>(null);
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState('');
+  const [err, setErr] = useState('');
+
+  const reload = useCallback(async () => {
+    try {
+      const r = await props.load();
+      setInfo(r);
+      setDraft(toDraft(r.config));
+      setErr('');
+    } catch (e) {
+      setErr((e as Error).message);
+    }
+  }, [props]);
+
+  // Se carga una sola vez, al desplegar la tarjeta
+  useEffect(() => {
+    if (open && !info) reload();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  async function run(fn: () => Promise<unknown>, done: string) {
+    setBusy(true);
+    setMsg('');
+    setErr('');
+    try {
+      await fn();
+      await reload();
+      setMsg(done);
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="card narrow">
+      <button type="button" className="card-head card-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        <div>
+          <h2>Textos de Facebook</h2>
+          <p className="sub">
+            Cómo reconoce la extensión los botones y avisos de Facebook. Si Facebook cambia un texto, corrígelo aquí:
+            la extensión lo descarga en cada publicación, sin reinstalarla.
+          </p>
+        </div>
+        <span className="ico chevron">{Icon.chevron}</span>
+      </button>
+      {open && (
+        <>
+          <div className="card-body">
+            {!draft ? (
+              <p className="muted small">{err ? `No se pudo cargar: ${err}` : 'Cargando…'}</p>
+            ) : (
+              <>
+                <p className="muted small">
+                  {info?.custom
+                    ? `Personalizados · guardados el ${fmt(info.updatedAt)}`
+                    : 'Valores de fábrica'}{' '}
+                  · un texto por línea, en minúsculas.
+                </p>
+                <div className="fb-grid">
+                  {FB_LISTS.map(({ key, label, help }) => (
+                    <label key={key} className="field">
+                      <span>{label}</span>
+                      <textarea
+                        rows={4}
+                        value={draft[key]}
+                        onChange={(e) => setDraft({ ...draft, [key]: e.target.value })}
+                      />
+                      <small className="muted">{help}</small>
+                    </label>
+                  ))}
+                </div>
+                <details className="fb-advanced">
+                  <summary>Selectores avanzados</summary>
+                  <div className="fb-grid">
+                    {FB_SELECTORS.map(({ key, label }) => (
+                      <label key={key} className="field">
+                        <span>{label}</span>
+                        <input
+                          className="mono"
+                          value={draft[key]}
+                          onChange={(e) => setDraft({ ...draft, [key]: e.target.value })}
+                        />
+                      </label>
+                    ))}
+                  </div>
+                </details>
+              </>
+            )}
+            {err && draft && <div className="alert">{err}</div>}
+            {msg && <div className="notice">{msg}</div>}
+          </div>
+          <div className="card-foot">
+            <div className="btn-row">
+              <button
+                className="btn btn-primary"
+                disabled={busy || !draft}
+                onClick={() => draft && run(() => props.save(fromDraft(draft)), 'Textos guardados. Se usarán en la próxima publicación.')}
+              >
+                Guardar textos
+              </button>
+              <button
+                className="btn btn-secondary"
+                disabled={busy || !info?.custom}
+                onClick={() => {
+                  if (window.confirm('¿Volver a los textos de fábrica? Se perderán tus cambios.'))
+                    run(props.reset, 'Restaurados los textos de fábrica.');
+                }}
+              >
+                Restaurar los de fábrica
+              </button>
+            </div>
+          </div>
+        </>
       )}
     </section>
   );
