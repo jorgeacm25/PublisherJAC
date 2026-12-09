@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/logo.png" alt="FB Publisher" width="280" /></p>
+
 # FB Publisher
 
 Crea una publicación una vez y se publica en varios grupos de Facebook en horarios distintos.
@@ -27,7 +29,7 @@ Crea una publicación una vez y se publica en varios grupos de Facebook en horar
   (o pegándolas si ese botón no aparece). Si Facebook no muestra las vistas previas, **no publica** y la
   tarea falla, para no salir solo con el texto. Si eso pasa, revisa los textos de `PHOTO_BUTTON_LABELS`
   en `extension/content.js`.
-- Tras actualizar la extensión, recárgala en `chrome://extensions` (versión 0.3.0 o posterior).
+- Tras actualizar la extensión, recárgala en `chrome://extensions` (versión 0.3.1 o posterior).
 
 ## Despliegue en Railway
 
@@ -76,3 +78,12 @@ Facebook suele marcar como spam: usa variantes por grupo o un ritmo más lento s
   como fallida («no confirmó») en vez de reintentarse, para no publicar dos veces. Revisa el grupo en
   Facebook antes de volver a programarla.
 - Usa una cuenta secundaria: automatizar publicaciones va contra los términos de Facebook.
+
+## Logo
+
+El original está en `docs/brand/logo-original.jpg`. Los iconos del panel (`web/public/`), de la extensión
+(`extension/icons/`) y `docs/logo.png` se generan desde él con `docs/brand/make-icons.ps1` (Windows PowerShell):
+
+```powershell
+.docsrandmake-icons.ps1 -Src .docsrandlogo-original.jpg -Out .iconos-generados
+```

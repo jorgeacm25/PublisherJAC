@@ -3,23 +3,67 @@
   <head>
     <meta charset="utf-8" />
     <title>FB Publisher - Opciones</title>
+    <link rel="icon" type="image/png" href="icons/icon32.png" />
     <style>
-      body { font-family: system-ui, sans-serif; max-width: 480px; margin: 32px auto; padding: 0 16px; }
-      label { display: block; margin: 16px 0 4px; font-weight: 600; }
-      input[type="text"], input[type="password"] { width: 100%; padding: 8px; box-sizing: border-box; }
-      button { margin-top: 20px; padding: 8px 16px; }
-      #status { margin-top: 12px; color: #2a7; }
+      :root { --accent: #4f46e5; --border: #e5e7eb; --muted: #6b7280; }
+      body {
+        margin: 0;
+        background: #f4f5f8;
+        color: #111827;
+        font-family: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+        font-size: 14px;
+      }
+      .card {
+        max-width: 440px;
+        margin: 40px auto;
+        padding: 28px 28px 24px;
+        background: #fff;
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        box-shadow: 0 1px 3px rgba(16, 24, 40, 0.05);
+      }
+      .logo { display: block; width: 200px; margin: 0 auto 8px; }
+      .sub { margin: 0 0 18px; text-align: center; color: var(--muted); font-size: 13px; }
+      label { display: block; margin: 14px 0 6px; font-weight: 500; font-size: 13px; }
+      input[type='text'], input[type='password'] {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 9px 12px;
+        border: 1px solid #d1d5db;
+        border-radius: 8px;
+        font: inherit;
+      }
+      input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.25); }
+      .check { display: flex; align-items: center; gap: 8px; font-weight: 400; }
+      .check input { accent-color: var(--accent); width: 16px; height: 16px; margin: 0; }
+      button {
+        margin-top: 20px;
+        width: 100%;
+        padding: 10px 16px;
+        border: 0;
+        border-radius: 8px;
+        background: var(--accent);
+        color: #fff;
+        font: inherit;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button:hover { background: #4338ca; }
+      #status { margin-top: 12px; min-height: 1em; text-align: center; color: #047857; }
     </style>
   </head>
   <body>
-    <h1>FB Publisher</h1>
-    <label for="backendUrl">URL del backend</label>
-    <input id="backendUrl" type="text" placeholder="https://tu-backend.up.railway.app" />
-    <label for="apiKey">Clave de API</label>
-    <input id="apiKey" type="password" />
-    <label><input id="enabled" type="checkbox" checked /> Publicación automática activada</label>
-    <button id="save">Guardar</button>
-    <div id="status"></div>
+    <div class="card">
+      <img class="logo" src="icons/logo.png" alt="FB Publisher" />
+      <p class="sub">Opciones de la extensión</p>
+      <label for="backendUrl">URL del backend</label>
+      <input id="backendUrl" type="text" placeholder="https://tu-backend.up.railway.app" />
+      <label for="apiKey">Clave de API</label>
+      <input id="apiKey" type="password" />
+      <label class="check"><input id="enabled" type="checkbox" checked /> Publicación automática activada</label>
+      <button id="save">Guardar</button>
+      <div id="status"></div>
+    </div>
     <script src="options.js"></script>
   </body>
 </html>
