@@ -49,6 +49,7 @@
         cursor: pointer;
       }
       button:hover { background: #4338ca; }
+      .hint { margin: 6px 0 0 24px; color: var(--muted); font-size: 12.5px; line-height: 1.45; }
       #status { margin-top: 12px; min-height: 1em; text-align: center; color: #047857; }
     </style>
   </head>
@@ -61,6 +62,11 @@
       <label for="apiKey">Clave de API</label>
       <input id="apiKey" type="password" />
       <label class="check"><input id="enabled" type="checkbox" checked /> Publicación automática activada</label>
+      <label class="check"><input id="dryRun" type="checkbox" checked /> Modo prueba: hacer todo menos pulsar «Publicar»</label>
+      <p class="hint">
+        En modo prueba la extensión abre el grupo, escribe el texto y adjunta las imágenes, pero no publica nada.
+        Desactívalo cuando las pruebas salgan bien en el panel (Estado → Ver registro).
+      </p>
       <button id="save">Guardar</button>
       <div id="status"></div>
     </div>

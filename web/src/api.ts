@@ -10,7 +10,7 @@ export type Task = {
   attempts: number;
   error: string | null;
   /** Lo que comprobó la extensión al publicar */
-  outcome: 'published' | 'pending_approval' | 'unverified' | null;
+  outcome: 'published' | 'pending_approval' | 'unverified' | 'dry_run' | null;
   evidence: string | null;
   groups: { name: string; url: string } | null;
   posts: { content: string } | null;
@@ -42,6 +42,8 @@ export type ExtensionStatus =
       version: string | null;
       enabled: boolean;
       busy: boolean;
+      /** Modo prueba: hace todo menos pulsar «Publicar» */
+      dryRun?: boolean;
     };
 
 export type Pace = 'fast' | 'normal' | 'safe';

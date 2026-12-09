@@ -29,7 +29,7 @@ Crea una publicación una vez y se publica en varios grupos de Facebook en horar
   (o pegándolas si ese botón no aparece). Si Facebook no muestra las vistas previas, **no publica** y la
   tarea falla, para no salir solo con el texto. Si eso pasa, revisa los textos de `PHOTO_BUTTON_LABELS`
   en `extension/content.js`.
-- Tras actualizar la extensión, recárgala en `chrome://extensions` (versión 0.5.0 o posterior).
+- Tras actualizar la extensión, recárgala en `chrome://extensions` (versión 0.6.0 o posterior).
 
 ## Despliegue en Railway
 
@@ -64,6 +64,24 @@ manda sobre el valor por defecto: súbelo allí para publicar en más de 10 grup
 - **Estado de la extensión:** la extensión avisa al servidor cada 30 s. La barra superior muestra
   «Extensión activa», «publicando», «pausada» o «sin señal hace …», y la cola avisa si hay tareas
   esperando y la extensión no responde (por ejemplo, con el ordenador apagado).
+
+## Cómo probar sin riesgo
+
+La extensión viene con el **modo prueba activado** (opciones de la extensión → «Modo prueba: hacer todo
+menos pulsar Publicar»). En modo prueba abre el grupo, abre la ventana de publicar, escribe el texto y adjunta
+las imágenes, comprueba que el botón «Publicar» está listo y se detiene **sin publicar**. La tarea queda como
+**Prueba OK** y en Estado → Ver registro se ve cada paso. El panel avisa arriba de que la extensión está en modo
+prueba. Las pruebas no cuentan para el cupo diario.
+
+Plan recomendado, de menos a más:
+
+1. **Modo prueba** en 1–2 grupos reales: comprueba en el registro que todos los pasos salen en verde.
+2. **Desactiva el modo prueba** y publica 1–2 veces en un **grupo privado tuyo** (créalo con solo tú como
+   miembro), con ritmo **Seguro**. En Estado deberían salir como «Confirmada por Facebook».
+3. **Una publicación** en un grupo real donde ya publicas a mano.
+4. Durante unos días, **3–5 grupos** con ritmo **Normal** y variantes por grupo. Solo después, más grupos.
+
+Para publicar de verdad una tarea que se probó, desactiva el modo prueba y pulsa «Reintentar» en ella.
 
 ## Resultado y registro de cada publicación
 
@@ -125,7 +143,10 @@ Facebook suele marcar como spam: usa variantes por grupo o un ritmo más lento s
 - Si la extensión empieza una publicación y no confirma el resultado en 10 minutos, la tarea queda
   como fallida («no confirmó») en vez de reintentarse, para no publicar dos veces. Revisa el grupo en
   Facebook antes de volver a programarla.
-- Usa una cuenta secundaria: automatizar publicaciones va contra los términos de Facebook.
+- Automatizar publicaciones va contra los términos de Facebook: siempre hay riesgo de que limiten la cuenta.
+  Facebook solo permite una cuenta personal por persona, así que una cuenta secundaria no es la solución
+  (va contra sus normas y una cuenta nueva publicando en grupos es más sospechosa). Lo que reduce el riesgo
+  es empezar en modo prueba, publicar poco, despacio y con textos variados (ver «Cómo probar sin riesgo»).
 
 ## Logo
 

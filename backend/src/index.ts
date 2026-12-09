@@ -510,6 +510,7 @@ const heartbeatSchema = z.object({
   version: z.string().max(20).optional(),
   enabled: z.boolean(),
   busy: z.boolean().default(false),
+  dryRun: z.boolean().default(false),
 });
 
 api.post(
@@ -517,11 +518,11 @@ api.post(
   wrap(async (req, res) => {
     const parsed = heartbeatSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
-    const { version, enabled, busy } = parsed.data;
+    const { version, enabled, busy, dryRun } = parsed.data;
     await pool.query(
-      `insert into extension_status (id, last_seen, version, enabled, busy) values (1, now(), $1, $2, $3)
-       on conflict (id) do update set last_seen = now(), version = $1, enabled = $2, busy = $3`,
-      [version ?? null, enabled, busy],
+      `insert into extension_status (id, last_seen, version, enabled, busy, dry_run) values (1, now(), $1, $2, $3, $4)
+       on conflict (id) do update set last_seen = now(), version = $1, enabled = $2, busy = $3, dry_run = $4`,
+      [version ?? null, enabled, busy, dryRun],
     );
     res.json({ ok: true });
   }),
@@ -531,7 +532,7 @@ api.get(
   '/extension/status',
   wrap(async (_req, res) => {
     const { rows } = await pool.query(
-      `select last_seen, version, enabled, busy,
+      `select last_seen, version, enabled, busy, dry_run,
               extract(epoch from now() - last_seen)::int as seconds_ago
        from extension_status where id = 1`,
     );
@@ -546,6 +547,7 @@ api.get(
       version: r.version,
       enabled: r.enabled,
       busy: r.busy,
+      dryRun: r.dry_run,
     });
   }),
 );
@@ -649,7 +651,8 @@ const resultSchema = z.object({
   ok: z.boolean(),
   error: z.string().optional(),
   // Lo que comprobó la extensión tras pulsar «Publicar»
-  outcome: z.enum(['published', 'pending_approval', 'unverified']).optional(),
+  // dry_run = modo prueba: todo listo pero sin pulsar «Publicar»
+  outcome: z.enum(['published', 'pending_approval', 'unverified', 'dry_run']).optional(),
   evidence: z.string().max(500).optional(),
 });
 
@@ -657,6 +660,7 @@ const OUTCOME_TEXT = {
   published: 'Facebook confirmó la publicación',
   pending_approval: 'Pendiente de aprobación del administrador',
   unverified: 'Publicada, sin aviso de Facebook que lo confirme',
+  dry_run: 'Modo prueba: todo listo, no se publicó',
 } as const;
 
 api.post(
@@ -672,7 +676,15 @@ api.post(
     // Solo se aceptan resultados de tareas en curso. Un éxito tardío también se acepta si la
     // tarea se había marcado como "sin confirmar", porque confirma que sí se publicó.
     let rowCount: number | null;
-    if (ok) {
+    if (ok && outcome === 'dry_run') {
+      // No se publicó: queda cancelada (no cuenta para el cupo) y se puede «Reintentar» para publicarla de verdad
+      ({ rowCount } = await pool.query(
+        `update tasks set status = 'cancelled', done_at = now(), error = null, outcome = 'dry_run', evidence = null
+         where id = $1 and status = 'running'`,
+        [req.params.id],
+      ));
+      if (rowCount) await logEvent(pool, req.params.id, 'result', 'ok', OUTCOME_TEXT.dry_run);
+    } else if (ok) {
       ({ rowCount } = await pool.query(
         `update tasks set status = 'done', done_at = now(), error = null, outcome = $3, evidence = $4
          where id = $1 and (status = 'running' or (status = 'failed' and error = $2))`,
