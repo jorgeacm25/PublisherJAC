@@ -9,11 +9,28 @@ export type Task = {
   done_at: string | null;
   attempts: number;
   error: string | null;
+  /** Lo que comprobó la extensión al publicar */
+  outcome: 'published' | 'pending_approval' | 'unverified' | null;
+  evidence: string | null;
   groups: { name: string; url: string } | null;
   posts: { content: string } | null;
 };
 
 export type UploadedImage = { id: string; url: string };
+
+export type TaskEvent = { at: string; step: string; status: 'ok' | 'error' | 'info'; detail: string | null };
+
+export type FbConfig = {
+  openComposerTexts: string[];
+  postButtonLabels: string[];
+  photoButtonLabels: string[];
+  pendingApprovalTexts: string[];
+  successTexts: string[];
+  errorTexts: string[];
+  selectors: { dialog: string; textbox: string; notices: string };
+};
+
+export type FbConfigResponse = { config: FbConfig; custom: boolean; updatedAt: string | null; defaults: FbConfig };
 
 export type ExtensionStatus =
   | { seen: false }
@@ -100,6 +117,11 @@ export function createApi(config: Config) {
     cancelPost: (id: string) =>
       request<{ ok: true; cancelled: number }>(`/posts/${id}/cancel`, { method: 'POST' }),
     extensionStatus: () => request<ExtensionStatus>('/extension/status'),
+    taskEvents: (id: string) => request<TaskEvent[]>(`/tasks/${id}/events`),
+    fbConfig: () => request<FbConfigResponse>('/fb-config'),
+    saveFbConfig: (config: FbConfig) =>
+      request<{ ok: true; config: FbConfig }>('/fb-config', { method: 'PUT', body: JSON.stringify(config) }),
+    resetFbConfig: () => request<{ ok: true; config: FbConfig }>('/fb-config', { method: 'DELETE' }),
     tasks: () => request<Task[]>('/tasks'),
     createPost: (
       content: string,

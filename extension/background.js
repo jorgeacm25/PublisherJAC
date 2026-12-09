@@ -57,8 +57,11 @@ async function poll() {
     if (!task) return;
     taskId = task.id;
 
-    await runTask(task);
-    await api(`/tasks/${task.id}/result`, { method: 'POST', body: JSON.stringify({ ok: true }) });
+    const result = await runTask(task);
+    await api(`/tasks/${task.id}/result`, {
+      method: 'POST',
+      body: JSON.stringify({ ok: true, outcome: result.outcome, evidence: result.evidence }),
+    });
   } catch (err) {
     console.error('Error en tarea', err);
     if (taskId) {
@@ -125,13 +128,65 @@ async function downloadImages(urls = []) {
   return images;
 }
 
+// Registro paso a paso de la tarea en el backend. Si falla, no interrumpe la publicación.
+async function logEvent(taskId, step, status, detail, at) {
+  try {
+    await api(`/tasks/${taskId}/events`, {
+      method: 'POST',
+      body: JSON.stringify({ step, status, detail: detail ? String(detail).slice(0, 1000) : undefined, at }),
+    });
+  } catch (_) {
+    /* backend anterior o caído */
+  }
+}
+
+// Textos y selectores de Facebook editados en el panel. Si no se pueden descargar,
+// el script de la página usa los suyos por defecto.
+async function loadFbConfig(taskId) {
+  try {
+    const { config } = await api('/fb-config');
+    return config;
+  } catch (err) {
+    await logEvent(taskId, 'fb_config', 'info', `Sin textos del servidor (${err.message}); se usan los de fábrica`);
+    return null;
+  }
+}
+
 async function runTask(task) {
-  const images = await downloadImages(task.imageUrls);
+  const config = await loadFbConfig(task.id);
+
+  let images = [];
+  if (task.imageUrls?.length) {
+    try {
+      images = await downloadImages(task.imageUrls);
+      await logEvent(task.id, 'download_images', 'ok', `${images.length} imagen(es) descargadas`);
+    } catch (err) {
+      await logEvent(task.id, 'download_images', 'error', err.message);
+      throw err;
+    }
+  }
+
   const tab = await chrome.tabs.create({ url: task.groupUrl, active: false });
   try {
-    await waitForTabComplete(tab.id);
-    const result = await sendToTab(tab.id, { type: 'PUBLISH', text: task.text, images });
+    try {
+      await waitForTabComplete(tab.id);
+      await logEvent(task.id, 'open_group', 'ok', task.groupUrl);
+    } catch (err) {
+      await logEvent(task.id, 'open_group', 'error', err.message);
+      throw err;
+    }
+
+    let result;
+    try {
+      result = await sendToTab(tab.id, { type: 'PUBLISH', text: task.text, images, config });
+    } catch (err) {
+      await logEvent(task.id, 'page', 'error', err.message);
+      throw err;
+    }
+    // El script de la página devuelve su registro en orden, con la hora de cada paso
+    for (const e of result?.events || []) await logEvent(task.id, e.step, e.status, e.detail, e.at);
     if (!result || !result.ok) throw new Error(result?.error || 'No se pudo publicar');
+    return result;
   } finally {
     // Pequeña espera para que Facebook termine de enviar antes de cerrar
     await new Promise((r) => setTimeout(r, 4000));

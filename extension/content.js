@@ -1,11 +1,33 @@
 // Content script: escribe y publica en la página de un grupo de Facebook.
-// OJO: Facebook cambia su HTML con frecuencia. Si algo falla, ajusta los textos/selectores de aquí.
+// Los textos y selectores llegan del backend (se editan en el panel, en Conexión → Textos de Facebook).
+// Los de aquí abajo solo se usan si no se pudieron descargar.
 
-const OPEN_COMPOSER_TEXTS = ['escribe algo', 'write something', 'crear una publicación', 'create a public post'];
-const POST_BUTTON_LABELS = ['publicar', 'post'];
+const DEFAULT_CONFIG = {
+  openComposerTexts: ['escribe algo', 'write something', 'crear una publicación', 'create a public post'],
+  postButtonLabels: ['publicar', 'post'],
+  photoButtonLabels: ['foto/video', 'photo/video', 'foto', 'photo'],
+  pendingApprovalTexts: [
+    'pendiente de aprobación',
+    'pendiente de revisión',
+    'un administrador',
+    'los administradores',
+    'pending approval',
+    'pending review',
+    'an admin',
+    'admins will review',
+  ],
+  successTexts: ['se publicó', 'se compartió', 'tu publicación ya está', 'your post is now', 'post shared', 'posted'],
+  errorTexts: ['no se pudo publicar', 'algo salió mal', 'inténtalo de nuevo', "couldn't post", 'something went wrong', 'try again'],
+  selectors: {
+    dialog: '[role="dialog"]',
+    textbox: '[role="textbox"][contenteditable="true"]',
+    notices: '[role="alert"], [role="status"], [aria-live="polite"], [aria-live="assertive"]',
+  },
+};
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const human = (min, max) => sleep(min + Math.random() * (max - min));
+const norm = (s) => (s || '').toLowerCase().replace(/\s+/g, ' ').trim();
 
 async function waitFor(fn, timeoutMs = 15000, step = 400) {
   const start = Date.now();
@@ -17,34 +39,34 @@ async function waitFor(fn, timeoutMs = 15000, step = 400) {
   return null;
 }
 
-function findOpenComposerButton() {
+/** Error con el paso en el que ocurrió, para el registro de la tarea. */
+class StepError extends Error {
+  constructor(step, message) {
+    super(message);
+    this.step = step;
+  }
+}
+
+function findOpenComposerButton(cfg) {
   const candidates = document.querySelectorAll('[role="button"], div[tabindex="0"]');
   for (const el of candidates) {
-    const text = (el.innerText || '').trim().toLowerCase();
-    if (text && text.length < 80 && OPEN_COMPOSER_TEXTS.some((t) => text.startsWith(t))) return el;
+    const text = norm(el.innerText);
+    if (text && text.length < 80 && cfg.openComposerTexts.some((t) => text.startsWith(t))) return el;
   }
   return null;
 }
 
-function findDialog() {
-  return document.querySelector('[role="dialog"]');
-}
+const findDialog = (cfg) => document.querySelector(cfg.selectors.dialog);
+const findTextbox = (cfg, dialog) => dialog.querySelector(cfg.selectors.textbox);
+const labelOf = (b) => norm(b.getAttribute('aria-label') || b.innerText);
 
-function findTextbox(dialog) {
-  return dialog.querySelector('[role="textbox"][contenteditable="true"]');
-}
-
-function findPostButton(dialog) {
-  const buttons = dialog.querySelectorAll('[role="button"], button');
-  for (const b of buttons) {
-    const label = (b.getAttribute('aria-label') || b.innerText || '').trim().toLowerCase();
-    const disabled = b.getAttribute('aria-disabled') === 'true';
-    if (!disabled && POST_BUTTON_LABELS.includes(label)) return b;
+function findPostButton(cfg, dialog) {
+  for (const b of dialog.querySelectorAll('[role="button"], button')) {
+    if (b.getAttribute('aria-disabled') === 'true') continue;
+    if (cfg.postButtonLabels.includes(labelOf(b))) return b;
   }
   return null;
 }
-
-const PHOTO_BUTTON_LABELS = ['foto/video', 'photo/video', 'foto', 'photo'];
 
 function dataUrlToFile({ name, type, dataUrl }) {
   const binary = atob(dataUrl.slice(dataUrl.indexOf(',') + 1));
@@ -66,16 +88,15 @@ function findImageInput(dialog) {
   return null;
 }
 
-function findPhotoButton(dialog) {
+function findPhotoButton(cfg, dialog) {
   for (const b of dialog.querySelectorAll('[role="button"], button')) {
-    const label = (b.getAttribute('aria-label') || b.innerText || '').trim().toLowerCase();
-    if (PHOTO_BUTTON_LABELS.includes(label)) return b;
+    if (cfg.photoButtonLabels.includes(labelOf(b))) return b;
   }
   return null;
 }
 
-/** Adjunta las imágenes y espera a ver sus vistas previas; si no aparecen, lanza un error. */
-async function attachImages(dialog, images, textbox) {
+/** Adjunta las imágenes y espera a ver sus vistas previas. Devuelve cómo se adjuntaron. */
+async function attachImages(cfg, dialog, images, textbox) {
   const files = images.map(dataUrlToFile);
   const target = countPreviews(dialog) + files.length;
   const makeTransfer = () => {
@@ -87,7 +108,7 @@ async function attachImages(dialog, images, textbox) {
   // 1) El campo de archivo de la ventana (si no está, se abre con el botón «Foto/video»)
   let input = findImageInput(dialog);
   if (!input) {
-    const photoBtn = findPhotoButton(dialog);
+    const photoBtn = findPhotoButton(cfg, dialog);
     if (photoBtn) {
       photoBtn.click();
       input = await waitFor(() => findImageInput(dialog), 8000);
@@ -97,31 +118,104 @@ async function attachImages(dialog, images, textbox) {
     input.files = makeTransfer().files;
     input.dispatchEvent(new Event('input', { bubbles: true }));
     input.dispatchEvent(new Event('change', { bubbles: true }));
-    if (await waitFor(() => countPreviews(dialog) >= target, 30000)) return;
+    if (await waitFor(() => countPreviews(dialog) >= target, 30000)) return 'campo de archivo';
   }
 
   // 2) Alternativa: pegar las imágenes en el cuadro de texto
   textbox.focus();
   textbox.dispatchEvent(new ClipboardEvent('paste', { clipboardData: makeTransfer(), bubbles: true, cancelable: true }));
-  if (await waitFor(() => countPreviews(dialog) >= target, 30000)) return;
+  if (await waitFor(() => countPreviews(dialog) >= target, 30000)) return 'pegado';
 
-  throw new Error(
-    `Facebook no mostró las ${files.length} imagen(es) adjuntas; no se publicó para no salir sin ellas`,
+  throw new StepError(
+    'attach_images',
+    `Facebook no mostró las ${files.length} imagen(es) adjuntas; no se publicó para no salir sin ellas` +
+      (input ? '' : ' (no se encontró el botón de fotos)'),
   );
 }
 
-async function publish(text, images = []) {
+/** Fragmento del texto alrededor de la frase encontrada, como prueba para el registro. */
+function snippet(text, phrase) {
+  const i = text.indexOf(phrase);
+  if (i < 0) return phrase;
+  return text.slice(Math.max(0, i - 60), i + phrase.length + 60).trim();
+}
+
+/** Texto del aviso que contiene la frase: primero en las zonas de avisos y si no, en el elemento más cercano. */
+function evidenceFor(cfg, phrase) {
+  for (const el of document.querySelectorAll(cfg.selectors.notices)) {
+    const t = norm(el.innerText);
+    if (t.includes(phrase)) return t.slice(0, 200);
+  }
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    if (norm(n.textContent).includes(phrase) && n.parentElement) return norm(n.parentElement.innerText).slice(0, 200);
+  }
+  return phrase;
+}
+
+/** Frases de la lista que aparecen ahora y no estaban antes de publicar. */
+function newPhrase(list, before, after) {
+  return list.find((p) => after.includes(p) && !before.includes(p));
+}
+
+/**
+ * Tras pulsar «Publicar»: espera a que se cierre la ventana (o a un error de Facebook) y luego
+ * busca el aviso que confirma la publicación o que la deja pendiente de aprobación.
+ */
+async function verify(cfg, dialog, beforeText) {
+  // 1) La ventana debe cerrarse; si Facebook muestra un error dentro, se informa
+  const closeDeadline = Date.now() + 25000;
+  while (Date.now() < closeDeadline) {
+    if (!document.contains(dialog)) break;
+    const inDialog = norm(dialog.innerText);
+    const err = cfg.errorTexts.find((t) => inDialog.includes(t));
+    if (err) throw new StepError('click_post', `Facebook mostró un error: «${snippet(inDialog, err)}»`);
+    await sleep(500);
+  }
+  if (document.contains(dialog)) {
+    throw new StepError('click_post', 'Facebook no confirmó la publicación (la ventana sigue abierta)');
+  }
+
+  // 2) Avisos nuevos en la página (también una ventana nueva como «Tu publicación está pendiente»)
+  let found = null;
+  const deadline = Date.now() + 12000;
+  while (Date.now() < deadline) {
+    const after = norm(document.body.innerText);
+    const pending = newPhrase(cfg.pendingApprovalTexts, beforeText, after);
+    if (pending) return { outcome: 'pending_approval', evidence: evidenceFor(cfg, pending) };
+    const ok = newPhrase(cfg.successTexts, beforeText, after);
+    if (ok && !found) {
+      found = { outcome: 'published', evidence: evidenceFor(cfg, ok) };
+      // A veces el aviso de «pendiente» llega justo después: se espera un poco más
+      await sleep(1500);
+      continue;
+    }
+    if (found) return found;
+    await sleep(700);
+  }
+  return found || { outcome: 'unverified', evidence: '' };
+}
+
+async function publish(text, images, cfg, log) {
   await human(1500, 3500); // dejar que cargue el feed del grupo
 
-  const opener = await waitFor(findOpenComposerButton, 20000);
-  if (!opener) throw new Error('No se encontró el cuadro para escribir. ¿Eres miembro del grupo y estás logueado?');
+  const opener = await waitFor(() => findOpenComposerButton(cfg), 20000);
+  if (!opener) {
+    throw new StepError(
+      'open_composer',
+      'No se encontró el cuadro para escribir. ¿Eres miembro del grupo y estás logueado? ' +
+        'Si Facebook cambió el texto del botón, corrígelo en Conexión → Textos de Facebook.',
+    );
+  }
+  const openerText = norm(opener.innerText).slice(0, 40);
   opener.click();
 
-  const dialog = await waitFor(findDialog, 10000);
-  if (!dialog) throw new Error('No se abrió la ventana de publicación');
+  const dialog = await waitFor(() => findDialog(cfg), 10000);
+  if (!dialog) throw new StepError('open_composer', 'No se abrió la ventana de publicación');
+  log('open_composer', 'ok', `Ventana abierta con «${openerText}»`);
 
-  const textbox = await waitFor(() => findTextbox(dialog), 10000);
-  if (!textbox) throw new Error('No se encontró el campo de texto');
+  const textbox = await waitFor(() => findTextbox(cfg, dialog), 10000);
+  if (!textbox) throw new StepError('type_text', 'No se encontró el campo de texto en la ventana');
   textbox.focus();
   await human(500, 1200);
 
@@ -132,28 +226,52 @@ async function publish(text, images = []) {
     if (i < lines.length - 1) document.execCommand('insertParagraph', false);
     await human(150, 400);
   }
+  const typed = norm(textbox.innerText).length;
+  if (typed === 0) throw new StepError('type_text', 'El texto no quedó escrito en el cuadro de Facebook');
+  log('type_text', 'ok', `${typed} caracteres escritos`);
   await human(1500, 3000);
 
   if (images.length) {
-    await attachImages(dialog, images, textbox);
+    const how = await attachImages(cfg, dialog, images, textbox);
+    log('attach_images', 'ok', `${images.length} imagen(es) adjuntas (${how})`);
     await human(2000, 4000);
   }
 
   // Con imágenes, el botón tarda más en activarse (espera a que terminen de subir)
-  const postBtn = await waitFor(() => findPostButton(dialog), images.length ? 90000 : 10000);
-  if (!postBtn) throw new Error('No se encontró el botón Publicar (o está deshabilitado)');
+  const postBtn = await waitFor(() => findPostButton(cfg, dialog), images.length ? 90000 : 10000);
+  if (!postBtn) throw new StepError('click_post', 'No se encontró el botón Publicar (o está deshabilitado)');
+  const beforeText = norm(document.body.innerText);
   postBtn.click();
+  log('click_post', 'ok', `Pulsado «${labelOf(postBtn)}»`);
 
-  // La ventana se cierra cuando la publicación se envía
-  const closed = await waitFor(() => !document.contains(dialog) || !findDialog(), 25000);
-  if (!closed) throw new Error('Facebook no confirmó la publicación (la ventana sigue abierta)');
-  return { ok: true };
+  const result = await verify(cfg, dialog, beforeText);
+  log(
+    'confirm',
+    result.outcome === 'unverified' ? 'info' : 'ok',
+    result.outcome === 'pending_approval'
+      ? `Pendiente de aprobación: «${result.evidence}»`
+      : result.outcome === 'published'
+        ? `Aviso de Facebook: «${result.evidence}»`
+        : 'La ventana se cerró pero no apareció ningún aviso reconocible',
+  );
+  return result;
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type !== 'PUBLISH') return;
-  publish(msg.text, msg.images || [])
-    .then(sendResponse)
-    .catch((err) => sendResponse({ ok: false, error: String(err.message || err) }));
+  const cfg = { ...DEFAULT_CONFIG, ...(msg.config || {}) };
+  cfg.selectors = { ...DEFAULT_CONFIG.selectors, ...((msg.config && msg.config.selectors) || {}) };
+  // El registro viaja con la respuesta, en orden y con la hora real de cada paso
+  const events = [];
+  const log = (step, status, detail) => events.push({ step, status, detail, at: new Date().toISOString() });
+
+  publish(msg.text, msg.images || [], cfg, log)
+    .then((r) => sendResponse({ ok: true, outcome: r.outcome, evidence: r.evidence, events }))
+    .catch((err) => {
+      const step = err.step || 'page';
+      const error = String(err.message || err);
+      log(step, 'error', error);
+      sendResponse({ ok: false, error, step, events });
+    });
   return true; // respuesta asíncrona
 });
