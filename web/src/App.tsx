@@ -30,7 +30,20 @@ const FALLBACK_CONFIG: AppConfig = {
   },
 };
 
-const fmtSecs = (s: number) => (s < 60 ? `${s} s` : s < 3600 ? `${Math.round(s / 60)} min` : `${Math.round(s / 360) / 10} h`);
+/** Evita que una respuesta inesperada de /config deje el panel en blanco. */
+function validConfig(c: unknown): c is AppConfig {
+  const x = c as Partial<AppConfig> | null;
+  return (
+    !!x &&
+    typeof x.maxPerDay === 'number' &&
+    !!x.paces &&
+    typeof x.defaultPace === 'string' &&
+    !!x.paces[x.defaultPace] &&
+    Object.values(x.paces).every((p) => typeof p?.minSec === 'number' && typeof p?.maxSec === 'number')
+  );
+}
+
+const fmtSecs =(s: number) => (s < 60 ? `${s} s` : s < 3600 ? `${Math.round(s / 60)} min` : `${Math.round(s / 360) / 10} h`);
 const paceRange = (p: PaceInfo) => `${fmtSecs(p.minSec)}–${fmtSecs(p.maxSec)}`;
 
 /** Duración aproximada de una tanda: esperas medias entre grupos + ~1 min por publicación. */
@@ -184,7 +197,7 @@ export default function App() {
     refreshTasks();
     api
       .config()
-      .then(setAppConfig)
+      .then((c) => setAppConfig(validConfig(c) ? c : FALLBACK_CONFIG))
       .catch(() => setAppConfig(FALLBACK_CONFIG));
     const id = setInterval(refreshTasks, REFRESH_MS);
     return () => clearInterval(id);
@@ -205,7 +218,7 @@ export default function App() {
     <div className="shell">
       <header className="topbar">
         <div className="brand">
-          <span className="brand-mark">{Icon.send}</span>
+          <img className="brand-mark" src="/logo-mark.png" alt="" width="34" height="34" />
           <div>
             <div className="brand-name">FB Publisher</div>
             <div className="brand-sub">
@@ -1013,6 +1026,10 @@ function Connection(props: { config: Config; onSave: (c: Config) => void }) {
 
   return (
     <section className="card narrow-sm">
+      <div className="connect-hero">
+        <img src="/logo-mark.png" alt="" width="72" height="72" />
+        <div className="connect-name">FB Publisher</div>
+      </div>
       <div className="card-head">
         <div>
           <h2>Conexión con el backend</h2>

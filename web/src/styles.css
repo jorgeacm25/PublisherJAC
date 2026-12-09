@@ -86,8 +86,9 @@ button { font: inherit; color: inherit; }
 }
 
 .brand { display: flex; align-items: center; gap: 12px; padding-right: 24px; border-right: 1px solid var(--border); }
-.brand-mark { width: 28px; height: 28px; color: var(--accent); display: inline-flex; }
-.brand-mark svg { stroke-width: 1.8; }
+.brand-mark { width: 34px; height: 34px; object-fit: contain; flex: none; }
+.connect-hero { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 28px 22px 4px; }
+.connect-name { font-size: 20px; font-weight: 700; letter-spacing: -0.01em; color: #1e2a4a; }
 .brand-name { font-size: 17px; font-weight: 700; letter-spacing: -0.01em; }
 .brand-sub { font-size: 12px; color: var(--muted); }
 
