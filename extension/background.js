@@ -1,4 +1,5 @@
-// Service worker: consulta tareas vencidas cada 30 s (mínimo de Chrome) y las ejecuta una a una.
+// Service worker: consulta tareas vencidas cada 30 s (mínimo del navegador) y las ejecuta una a una.
+// Funciona igual en Chrome y en Edge (ambos son Chromium y usan la misma API de extensiones).
 
 const ALARM = 'poll-tasks';
 let busy = false;

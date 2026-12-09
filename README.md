@@ -8,7 +8,7 @@ Crea una publicación una vez y se publica en varios grupos de Facebook en horar
 
 - `backend/`: API (Express + TypeScript + Postgres). Crea tareas escalonadas, las entrega a la extensión y sirve el panel web.
 - `web/`: panel en React + Vite. Pestañas: Publicar, Grupos, Estado y Conexión.
-- `extension/`: extensión de Chrome (Manifest V3). Consulta tareas pendientes y publica desde tu navegador ya logueado.
+- `extension/`: extensión para Chrome o Edge (Manifest V3). Consulta tareas pendientes y publica desde tu navegador ya logueado.
 - `Dockerfile`: construye panel y backend en un solo servicio.
 
 ## Flujo
@@ -29,7 +29,7 @@ Crea una publicación una vez y se publica en varios grupos de Facebook en horar
   (o pegándolas si ese botón no aparece). Si Facebook no muestra las vistas previas, **no publica** y la
   tarea falla, para no salir solo con el texto. Si eso pasa, revisa los textos de `PHOTO_BUTTON_LABELS`
   en `extension/content.js`.
-- Tras actualizar la extensión, recárgala en `chrome://extensions` (versión 0.6.0 o posterior).
+- Tras actualizar la extensión, recárgala en `chrome://extensions` o `edge://extensions` (versión 0.6.0 o posterior).
 
 ## Despliegue en Railway
 
@@ -44,9 +44,14 @@ manda sobre el valor por defecto: súbelo allí para publicar en más de 10 grup
 ## Uso
 
 1. Abre la URL pública del servicio y, en la pestaña Conexión, pon la clave de API.
-2. En Chrome: `chrome://extensions` → modo desarrollador → "Cargar descomprimida" → carpeta `extension/`.
-3. En las opciones de la extensión pon la URL del servicio y la misma clave.
-4. Añade tus grupos y programa publicaciones. Chrome debe estar abierto con la extensión activa.
+2. Carga la extensión en tu navegador:
+   - **Chrome:** `chrome://extensions` → «Modo de desarrollador» → «Cargar descomprimida» → carpeta `extension/`.
+   - **Edge:** `edge://extensions` → «Modo de desarrollador» (abajo a la izquierda) → «Cargar desempaquetada» →
+     carpeta `extension/`. Edge puede avisar de que hay extensiones en modo de desarrollador: es normal.
+3. En las opciones de la extensión pon la URL del servicio y la misma clave (en Edge: «Detalles» →
+   «Opciones de extensión»).
+4. Inicia sesión en Facebook **en ese mismo navegador**: la extensión usa su sesión.
+5. Añade tus grupos y programa publicaciones. El navegador debe estar abierto con la extensión activa.
 
 ## Desarrollo local
 
@@ -102,20 +107,26 @@ falta tocar ni recargar la extensión. «Restaurar los de fábrica» vuelve a lo
 
 ## Equipo siempre encendido
 
-La extensión solo publica mientras Chrome está abierto. Lo más práctico es dejar un equipo dedicado
+La extensión solo publica mientras el navegador (Chrome o Edge) está abierto. Lo más práctico es dejar un equipo dedicado
 (un portátil viejo o un mini PC) en casa:
 
-1. **Instala Chrome**, inicia sesión en Facebook con la cuenta que publica y carga la extensión
-   (`chrome://extensions` → modo desarrollador → «Cargar descomprimida»). Ponle la URL y la clave en sus opciones.
+1. **Prepara el navegador** (Chrome o Edge): inicia sesión en Facebook con la cuenta que publica y carga la
+   extensión como se explica en «Uso». Ponle la URL y la clave en sus opciones.
 2. **Que no se suspenda:** Configuración de Windows → Sistema → Energía → «Suspender» y «Apagar la pantalla»
    en **Nunca** (con el portátil enchufado). Si es portátil, en Panel de control → Opciones de energía →
    «Elegir el comportamiento al cerrar la tapa» → **No hacer nada**.
-3. **Que Chrome arranque solo:** pulsa Win + R, escribe `shell:startup` y crea ahí un acceso directo a Chrome.
-   En Chrome → Configuración → «Al abrir» elige **Continuar donde lo dejaste**.
+3. **Que el navegador arranque solo:** pulsa Win + R, escribe `shell:startup` y crea ahí un acceso directo a tu
+   navegador. Además:
+   - **Chrome:** Configuración → «Al abrir» → **Continuar donde lo dejaste**.
+   - **Edge:** Configuración → Inicio, página principal y nuevas pestañas → «Cuando se inicie Edge» →
+     **Abrir pestañas de la sesión anterior**.
 4. **Que Windows no reinicie por sorpresa:** Windows Update → Opciones avanzadas → «Horas activas» que cubran
-   el horario de publicación. Si se reinicia, Chrome vuelve a abrirse solo por el paso 3.
-5. **Deja una ventana de Chrome abierta** (puede estar minimizada). La extensión abre los grupos en pestañas
+   el horario de publicación. Si se reinicia, el navegador vuelve a abrirse solo por el paso 3.
+5. **Deja una ventana del navegador abierta** (puede estar minimizada). La extensión abre los grupos en pestañas
    de fondo y las cierra al terminar.
+   - **Solo en Edge:** Configuración → Sistema y rendimiento → Optimizar el rendimiento → añade `facebook.com` a
+     «No poner nunca estos sitios en suspensión» (Edge duerme las pestañas de fondo), y deja activado «Continuar
+     ejecutando extensiones y aplicaciones en segundo plano cuando Microsoft Edge esté cerrado».
 6. **Compruébalo desde el móvil:** en el panel, arriba debe poner «En línea · Extensión activa». Si pone
    «sin señal hace …», el equipo está apagado, suspendido o sin internet; la cola también lo avisa.
 
@@ -138,7 +149,7 @@ Facebook suele marcar como spam: usa variantes por grupo o un ritmo más lento s
 - Máximo 30 publicaciones por día (`MAX_PER_DAY`), contando el día en la hora local
   (`TIMEZONE`, por defecto `America/Havana`). Al llenarse, sigue al día siguiente a las 9:00 (`DAY_START_HOUR`).
 - La espera del ritmo elegido se respeta también entre publicaciones programadas por separado y aunque
-  haya tareas atrasadas (Chrome cerrado): nunca se abre otro grupo antes de la espera mínima.
+  haya tareas atrasadas (navegador cerrado): nunca se abre otro grupo antes de la espera mínima.
 - Una sola publicación a la vez.
 - Si la extensión empieza una publicación y no confirma el resultado en 10 minutos, la tarea queda
   como fallida («no confirmó») en vez de reintentarse, para no publicar dos veces. Revisa el grupo en
